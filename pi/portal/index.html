@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Welcome</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0d12;color:#eceef1;font-family:-apple-system,Segoe UI,sans-serif;overflow:hidden;touch-action:none}
+  #top{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;padding:12px 16px;font-size:16px;z-index:2}
+  #top b{color:#ffd35a}
+  canvas{display:block;width:100%;height:100%}
+  #panel{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;z-index:3;background:rgba(11,13,18,.82)}
+  #panel h1{margin:0 0 6px;font-size:30px}
+  #panel p{margin:4px 0;color:#9ba1ab}
+  .btn{margin-top:14px;padding:13px 26px;border:0;border-radius:12px;font-size:17px;font-weight:600;color:#fff;background:#3b8bff;min-width:220px}
+  .go{background:#30c75a}
+  form{margin:0}
+</style>
+</head>
+<body>
+<div id="top"><span>Score <b id="score">0</b></span><span id="lives"></span><span>Best <b id="best">0</b></span></div>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>Star Catch</h1>
+  <p>Slide to move. Catch the stars, dodge the rocks.</p>
+  <p id="last"></p>
+  <button class="btn" id="play">Play</button>
+  <form method="post" action="/__pirouter/continue"><button class="btn go">Continue to the internet</button></form>
+</div>
+<script>
+(function(){
+  var c=document.getElementById('c'),x=c.getContext('2d'),panel=document.getElementById('panel');
+  var scoreEl=document.getElementById('score'),bestEl=document.getElementById('best'),livesEl=document.getElementById('lives');
+  var W,H,dpr,player,items,score,lives,t0,running=false,spawnT,best=0;
+  try{best=+localStorage.getItem('starcatch-best')||0}catch(e){}
+  bestEl.textContent=best;
+  function size(){dpr=window.devicePixelRatio||1;W=innerWidth;H=innerHeight;c.width=W*dpr;c.height=H*dpr;x.setTransform(dpr,0,0,dpr,0,0)}
+  addEventListener('resize',size);size();
+  function reset(){player={x:W/2,w:Math.max(70,W*0.18),y:H-60};items=[];score=0;lives=3;spawnT=0;t0=performance.now();hud()}
+  function hud(){scoreEl.textContent=score;livesEl.textContent='♥'.repeat(lives)}
+  function move(px){player.x=Math.max(player.w/2,Math.min(W-player.w/2,px))}
+  c.addEventListener('pointerdown',function(e){move(e.clientX)});
+  c.addEventListener('pointermove',function(e){if(e.buttons||e.pointerType!=='mouse')move(e.clientX)});
+  addEventListener('keydown',function(e){if(e.key==='ArrowLeft')move(player.x-40);if(e.key==='ArrowRight')move(player.x+40)});
+  function spawn(level){
+    var rock=Math.random()<Math.min(0.45,0.18+level*0.02);
+    items.push({x:20+Math.random()*(W-40),y:-20,r:rock?16:12,v:(140+level*18)*(0.8+Math.random()*0.5),rock:rock,a:Math.random()*6});
+  }
+  function star(cx,cy,r,a){x.beginPath();for(var i=0;i<10;i++){var rr=i%2?r*0.45:r,ang=a+i*Math.PI/5;x.lineTo(cx+Math.cos(ang)*rr,cy+Math.sin(ang)*rr)}x.closePath();x.fill()}
+  var last=performance.now();
+  function frame(now){
+    var dt=Math.min(0.05,(now-last)/1000);last=now;
+    x.fillStyle='#0b0d12';x.fillRect(0,0,W,H);
+    if(running){
+      var level=Math.floor((now-t0)/8000);
+      spawnT-=dt;if(spawnT<=0){spawn(level);spawnT=Math.max(0.22,0.8-level*0.06)}
+      for(var i=items.length-1;i>=0;i--){
+        var it=items[i];it.y+=it.v*dt;it.a+=dt*2;
+        var hit=it.y+it.r>player.y-8&&it.y-it.r<player.y+8&&Math.abs(it.x-player.x)<player.w/2+it.r*0.6;
+        if(hit){items.splice(i,1);if(it.rock){lives--;if(navigator.vibrate)navigator.vibrate(60)}else score++;hud();if(lives<=0)return end()}
+        else if(it.y-it.r>H)items.splice(i,1);
+      }
+    }
+    for(var j=0;j<items.length;j++){var o=items[j];
+      if(o.rock){x.fillStyle='#7a6f66';x.beginPath();x.arc(o.x,o.y,o.r,0,7);x.fill()}
+      else{x.fillStyle='#ffd35a';star(o.x,o.y,o.r,o.a)}}
+    x.fillStyle='#3b8bff';x.beginPath();
+    if(x.roundRect)x.roundRect(player.x-player.w/2,player.y-8,player.w,16,8);else x.rect(player.x-player.w/2,player.y-8,player.w,16);
+    x.fill();
+    requestAnimationFrame(frame);
+  }
+  function end(){
+    running=false;
+    if(score>best){best=score;try{localStorage.setItem('starcatch-best',best)}catch(e){}}
+    bestEl.textContent=best;
+    document.getElementById('last').textContent='You caught '+score+' star'+(score===1?'':'s')+'.';
+    document.getElementById('play').textContent='Play again';
+    panel.style.display='flex';
+    requestAnimationFrame(frame);
+  }
+  document.getElementById('play').onclick=function(){reset();panel.style.display='none';running=true};
+  reset();requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "ssid": "Pi Router",
+  "password": "changeme123",
+  "band": "bg",
+  "channel": 6,
+  "hidden": false,
+  "country": "US",
+  "hiddify_port": 12334,
+  "version": 0
+}

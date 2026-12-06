@@ -1,0 +1,43 @@
+{
+  "log": { "level": "warn" },
+  "dns": {
+    "servers": [
+      { "type": "tcp", "tag": "phone-dns", "server": "1.1.1.1", "detour": "phone" }
+    ],
+    "final": "phone-dns",
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "tun0",
+      "address": ["172.19.0.1/30"],
+      "mtu": 1500,
+      "auto_route": true,
+      "strict_route": false,
+      "stack": "gvisor",
+      "route_exclude_address": ["10.42.0.0/24", "127.0.0.0/8", "169.254.0.0/16"]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "socks",
+      "tag": "phone",
+      "server": "127.0.0.1",
+      "server_port": 12334,
+      "version": "5",
+      "udp_over_tcp": { "enabled": true, "version": 2 }
+    },
+    { "type": "direct", "tag": "direct" }
+  ],
+  "route": {
+    "rules": [
+      { "action": "sniff" },
+      { "protocol": "dns", "action": "hijack-dns" },
+      { "ip_is_private": true, "outbound": "direct" }
+    ],
+    "final": "phone",
+    "auto_detect_interface": true
+  }
+}

@@ -1,0 +1,5 @@
+ios/build/
+ios/Payload/
+ios/*.ipa
+ios/PiRouter.xcodeproj/
+__pycache__/

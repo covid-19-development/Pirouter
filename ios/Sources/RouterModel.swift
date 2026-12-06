@@ -1,0 +1,197 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+struct PiClient: Codable, Hashable {
+    var mac: String
+    var ip: String
+    var name: String
+}
+
+/// What the Pi reports (see app_status_payload in router.py).
+struct PiStatus: Codable {
+    var ssid: String?
+    var password: String?
+    var band: String?
+    var hidden: Bool?
+    var version: Int?
+    var phone: String?
+    var proxy_ok: Bool?
+    var clients: [PiClient]?
+    var uptime: Int?
+    var portal_enabled: Bool?
+    var portal_hours: Int?
+    var hiddify_port: Int?
+    var admin_set: Bool?
+    var admin_version: Int?
+    var message: String?
+}
+
+/// What the app asks the Pi to use (served at GET /wanted).
+struct Wanted: Codable {
+    var version: Int
+    var ssid: String
+    var password: String
+    var band: String
+    var hidden: Bool
+    var hiddify_port: Int
+    var portal_enabled: Bool
+    var portal_hours: Int
+    var admin_password: String?
+    var admin_version: Int?
+}
+
+@MainActor
+final class RouterModel: ObservableObject {
+    // Editable settings
+    @Published var ssid = "" { didSet { edited() } }
+    @Published var wifiPassword = "" { didSet { edited() } }
+    @Published var band = "bg" { didSet { edited() } }
+    @Published var hidden = false { didSet { edited() } }
+    @Published var portalEnabled = false { didSet { edited() } }
+    @Published var portalHours = "12" { didSet { edited() } }
+    @Published var hiddifyPort = "12334" { didSet { edited() } }
+    @Published var newAdmin = ""
+    @Published var newAdmin2 = ""
+    @Published var keepAwake = true { didSet { applyIdleTimer() } }
+
+    // State
+    @Published private(set) var status: PiStatus?
+    @Published private(set) var lastSeen: Date?
+    @Published private(set) var serverState = "starting"
+    @Published private(set) var note = ""
+    @Published private(set) var noteIsError = false
+    @Published private(set) var dirty = false
+    @Published private(set) var sending = false
+    @Published var now = Date()
+
+    private let server = LocalServer()
+    private var loading = false
+    private var active = false
+    private var pendingVersion = 0
+    private var adminPendingVersion = 0
+    private var lastWanted: Wanted?
+    private var ticker: Timer?
+
+    init() {
+        server.onStatus = { [weak self] data in
+            Task { @MainActor in self?.received(data) }
+        }
+        server.onState = { [weak self] s in
+            Task { @MainActor in self?.serverState = s }
+        }
+        ticker = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.now = Date() }
+        }
+    }
+
+    var connected: Bool {
+        guard let t = lastSeen else { return false }
+        return now.timeIntervalSince(t) < 12
+    }
+
+    func scene(active isActive: Bool) {
+        active = isActive
+        if isActive { server.start() } else { server.stop() }
+        applyIdleTimer()
+    }
+
+    private func applyIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = keepAwake && active
+    }
+
+    private func edited() {
+        if !loading { dirty = true }
+    }
+
+    // MARK: - From the Pi
+
+    private func received(_ data: Data) {
+        guard let s = try? JSONDecoder().decode(PiStatus.self, from: data) else { return }
+        status = s
+        lastSeen = Date()
+        now = Date()
+
+        if adminPendingVersion > 0, let v = s.admin_version, v >= adminPendingVersion {
+            adminPendingVersion = 0
+            if var w = lastWanted {           // stop serving the password once it's applied
+                w.admin_password = nil
+                publish(w)
+            }
+            setNote("Admin password changed.", error: false)
+        }
+        if pendingVersion > 0, let v = s.version, v >= pendingVersion {
+            pendingVersion = 0
+            sending = false
+            if let m = s.message, !m.isEmpty {
+                setNote(m, error: true)
+            } else if adminPendingVersion == 0 {
+                setNote("Saved on the Pi.", error: false)
+            }
+            dirty = false
+        }
+        if !dirty && pendingVersion == 0 {
+            load(from: s)
+        }
+    }
+
+    private func load(from s: PiStatus) {
+        loading = true
+        if let v = s.ssid { ssid = v }
+        if let v = s.password { wifiPassword = v }
+        if let v = s.band { band = v }
+        if let v = s.hidden { hidden = v }
+        if let v = s.portal_enabled { portalEnabled = v }
+        if let v = s.portal_hours { portalHours = String(v) }
+        if let v = s.hiddify_port { hiddifyPort = String(v) }
+        loading = false
+    }
+
+    // MARK: - To the Pi
+
+    func apply() {
+        let name = ssid.trimmingCharacters(in: .whitespaces)
+        guard (1...32).contains(name.utf8.count) else { return setNote("Network name must be 1-32 characters.", error: true) }
+        guard (8...63).contains(wifiPassword.count) else { return setNote("Wi-Fi password must be 8-63 characters.", error: true) }
+        guard let port = Int(hiddifyPort), (1...65535).contains(port) else { return setNote("Hiddify port must be a number from 1 to 65535.", error: true) }
+        guard let hours = Int(portalHours), (1...720).contains(hours) else { return setNote("Welcome page hours must be 1-720.", error: true) }
+        if !newAdmin.isEmpty || !newAdmin2.isEmpty {
+            guard newAdmin == newAdmin2 else { return setNote("The two admin passwords don't match.", error: true) }
+            guard newAdmin.count >= 8 else { return setNote("Admin password must be at least 8 characters.", error: true) }
+        }
+
+        let version = max(Int(Date().timeIntervalSince1970), (status?.version ?? 0) + 1)
+        var w = Wanted(version: version, ssid: name, password: wifiPassword, band: band, hidden: hidden,
+                       hiddify_port: port, portal_enabled: portalEnabled, portal_hours: hours,
+                       admin_password: nil, admin_version: nil)
+        if !newAdmin.isEmpty {
+            w.admin_password = newAdmin
+            w.admin_version = version
+            adminPendingVersion = version
+        }
+        pendingVersion = version
+        publish(w)
+        newAdmin = ""
+        newAdmin2 = ""
+        sending = true
+        setNote(connected ? "Sending to the Pi..." : "Waiting for the Pi. Keep this app open with the Pi plugged in.", error: false)
+    }
+
+    func discardEdits() {
+        dirty = false
+        if let s = status { load(from: s) }
+        setNote("", error: false)
+    }
+
+    private func publish(_ w: Wanted) {
+        lastWanted = w
+        if let data = try? JSONEncoder().encode(w) {
+            server.setWanted(data)
+        }
+    }
+
+    private func setNote(_ text: String, error: Bool) {
+        note = text
+        noteIsError = error
+    }
+}

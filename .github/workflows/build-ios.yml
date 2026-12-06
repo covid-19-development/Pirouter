@@ -1,0 +1,36 @@
+name: Build iPhone app
+
+on:
+  push:
+    paths: ["ios/**", ".github/workflows/build-ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Build (unsigned; Sideloadly signs it with your Apple ID)
+        run: |
+          cd ios
+          xcodebuild -project PiRouter.xcodeproj -scheme PiRouter -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package .ipa
+        run: |
+          cd ios
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PiRouter.app Payload/
+          zip -qry PiRouter.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PiRouter-ipa
+          path: ios/PiRouter.ipa
