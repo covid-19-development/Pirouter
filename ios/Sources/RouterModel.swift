@@ -8,8 +8,48 @@ struct PiClient: Codable, Hashable {
     var name: String
 }
 
+/// One device that has used the Pi's Wi-Fi (see Devices.listing in router.py).
+struct PiDevice: Codable, Hashable, Identifiable {
+    var mac: String
+    var ip: String?
+    var host: String?
+    var name: String?
+    var online: Bool?
+    var seen: Int?
+    var up_rate: Int?
+    var down_rate: Int?
+    var today: Int?
+    var month: Int?
+    var total: Int?
+    var limit_mb: Int?
+    var period: String?
+    var used: Int?
+    var paused: Bool?
+    var blocked: Bool?
+    var over_limit: Bool?
+
+    var id: String { mac }
+    var displayName: String {
+        if let n = name, !n.isEmpty { return n }
+        return "Unknown device"
+    }
+}
+
+/// A device command for the Pi (pause, block, limit...). `id` only ever grows; the Pi reports
+/// the last one it applied as `action_id`.
+struct DeviceAction: Codable, Hashable {
+    var id: Int
+    var mac: String
+    var action: String
+    var name: String?
+    var limit_mb: Int?
+    var period: String?
+}
+
 /// What the Pi reports (see app_status_payload in router.py).
 struct PiStatus: Codable {
+    var devices: [PiDevice]?
+    var action_id: Int?
     var ssid: String?
     var password: String?
     var band: String?
@@ -39,6 +79,7 @@ struct Wanted: Codable {
     var portal_hours: Int
     var admin_password: String?
     var admin_version: Int?
+    var actions: [DeviceAction]?
 }
 
 @MainActor
@@ -83,6 +124,8 @@ final class RouterModel: ObservableObject {
     private var pendingVersion = 0
     private var adminPendingVersion = 0
     private var lastWanted: Wanted?
+    @Published private(set) var pendingActions: [DeviceAction] = []
+    private var lastActionId = 0
     private var ticker: Timer?
 
     init() {
@@ -167,6 +210,12 @@ final class RouterModel: ObservableObject {
         lastSeen = Date()
         now = Date()
 
+        if let done = s.action_id, !pendingActions.isEmpty {
+            let before = pendingActions.count
+            pendingActions.removeAll { $0.id <= done }
+            if pendingActions.count != before { republish() }
+        }
+
         if adminPendingVersion > 0, let v = s.admin_version, v >= adminPendingVersion {
             adminPendingVersion = 0
             if var w = lastWanted {           // stop serving the password once it's applied
@@ -233,6 +282,27 @@ final class RouterModel: ObservableObject {
         setNote(connected ? "Sending to the Pi..." : "Waiting for the Pi. Keep this app open with the Pi plugged in.", error: false)
     }
 
+    // MARK: - Devices
+
+    func device(_ d: PiDevice, _ action: String, name: String? = nil, limitMB: Int? = nil, period: String? = nil) {
+        let id = max(Int(Date().timeIntervalSince1970 * 1000), lastActionId + 1, (status?.action_id ?? 0) + 1)
+        lastActionId = id
+        pendingActions.append(DeviceAction(id: id, mac: d.mac, action: action, name: name, limit_mb: limitMB, period: period))
+        republish()
+    }
+
+    func isPending(_ d: PiDevice) -> Bool {
+        pendingActions.contains { $0.mac == d.mac }
+    }
+
+    private func republish() {
+        var w = lastWanted ?? Wanted(version: 0, ssid: "", password: "", band: "bg", hidden: false,
+                                      hiddify_port: Int(proxyPort), portal_enabled: false, portal_hours: 12,
+                                      admin_password: nil, admin_version: nil, actions: nil)
+        w.actions = pendingActions.isEmpty ? nil : pendingActions
+        publish(w)
+    }
+
     func discardEdits() {
         dirty = false
         if let s = status { load(from: s) }
@@ -240,6 +310,8 @@ final class RouterModel: ObservableObject {
     }
 
     private func publish(_ w: Wanted) {
+        var w = w
+        w.actions = pendingActions.isEmpty ? nil : pendingActions
         lastWanted = w
         if let data = try? JSONEncoder().encode(w) {
             server.setWanted(data)

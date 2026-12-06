@@ -321,25 +321,380 @@ def app_request(method, path, body=None, timeout=3):
         return None
 
 
-def connected_clients():
-    rc, txt = run(["iw", "dev", "wlan0", "station", "dump"], timeout=5)
-    macs = [l.split()[1] for l in txt.splitlines() if l.startswith("Station ")] if rc == 0 else []
+LEASES = "/var/lib/NetworkManager/dnsmasq-wlan0.leases"
+
+
+def read_leases():
+    """mac -> (ip, hostname) from dnsmasq's lease file."""
     leases = {}
     try:
-        with open("/var/lib/NetworkManager/dnsmasq-wlan0.leases") as f:
+        with open(LEASES) as f:
             for line in f:
                 p = line.split()
                 if len(p) >= 4:
                     leases[p[1].lower()] = (p[2], "" if p[3] == "*" else p[3])
     except Exception:  # noqa: BLE001
         pass
-    return [{"mac": m, "ip": leases.get(m.lower(), ("", ""))[0], "name": leases.get(m.lower(), ("", ""))[1]} for m in macs]
+    return leases
+
+
+def connected_clients():
+    rc, txt = run(["iw", "dev", "wlan0", "station", "dump"], timeout=5)
+    macs = [l.split()[1].lower() for l in txt.splitlines() if l.startswith("Station ")] if rc == 0 else []
+    leases = read_leases()
+    return [{"mac": m, "ip": leases.get(m, ("", ""))[0], "name": leases.get(m, ("", ""))[1]} for m in macs]
+
+
+# ======================================================================= devices: usage, limits, pause, block
+
+USAGE = os.path.join(CONFIG_DIR, "usage.json")
+NFT_DEV = "pirouter_devices"
+PERIODS = ("day", "month", "total")
+MAC_CHARS = set("0123456789abcdef:")
+
+
+def valid_mac(mac):
+    return isinstance(mac, str) and len(mac) == 17 and set(mac.lower()) <= MAC_CHARS and mac.count(":") == 5
+
+
+def fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1000.0
+    return "%.1f GB" % n
+
+
+class Devices:
+    """Per-device data counting (nftables counters per IP, credited to the device's MAC),
+    data limits, pause and block. Settings live in config.json "devices"; usage in usage.json."""
+    lock = threading.Lock()
+    usage = {}          # mac -> {"day","day_key","month","month_key","total","ip","host","seen","up","down"}
+    last = {}           # rule comment -> last counter bytes
+    counted = set()     # IPs that have counting rules
+    blocked_now = (frozenset(), frozenset())
+    last_tick = 0.0
+    last_save = 0.0
+    changed = False
+    ether_ok = True
+    tick_lock = threading.Lock()
+
+    # ---- firewall
+    @classmethod
+    def setup(cls):
+        run(["nft", "delete", "table", "inet", NFT_DEV])
+        ether = '    iifname "wlan0" ether saddr @block_mac drop\n'
+        rules = """
+table inet %(t)s {
+  set block_ip { type ipv4_addr; }
+  set block_mac { type ether_addr; }
+  chain fwd {
+    type filter hook forward priority filter - 10; policy accept;
+%(ether)s    ip saddr @block_ip drop
+    ip daddr @block_ip drop
+    jump count
+  }
+  chain count {
+  }
+}
+"""
+        rc, out = run(["nft", "-f", "-"], input_text=rules % {"t": NFT_DEV, "ether": ether})
+        if rc != 0:
+            log("device firewall (with MAC rule) failed, retrying without:", out.strip())
+            cls.ether_ok = False
+            rc, out = run(["nft", "-f", "-"], input_text=rules % {"t": NFT_DEV, "ether": ""})
+            if rc != 0:
+                log("device firewall failed:", out.strip())
+        with cls.lock:
+            cls.counted = set()
+            cls.last = {}
+            cls.blocked_now = (frozenset(), frozenset())
+
+    @classmethod
+    def load(cls):
+        try:
+            with open(USAGE) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cls.usage = {k: v for k, v in data.items() if valid_mac(k) and isinstance(v, dict)}
+        except Exception:  # noqa: BLE001
+            cls.usage = {}
+
+    @classmethod
+    def save(cls):
+        with cls.lock:
+            data = json.dumps(cls.usage)
+            cls.changed = False
+            cls.last_save = time.time()
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = USAGE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(data)
+        os.replace(tmp, USAGE)
+
+    @staticmethod
+    def _keys():
+        return time.strftime("%Y-%m-%d"), time.strftime("%Y-%m")
+
+    @classmethod
+    def _entry(cls, mac):
+        day, month = cls._keys()
+        u = cls.usage.setdefault(mac, {"day": 0, "day_key": day, "month": 0, "month_key": month, "total": 0,
+                                       "ip": "", "host": "", "seen": 0, "up": 0, "down": 0})
+        if u.get("day_key") != day:
+            u["day"], u["day_key"] = 0, day
+        if u.get("month_key") != month:
+            u["month"], u["month_key"] = 0, month
+        return u
+
+    @staticmethod
+    def _read_counters():
+        rc, out = run(["nft", "-j", "list", "chain", "inet", NFT_DEV, "count"], timeout=8)
+        result = {}
+        if rc != 0:
+            return result
+        try:
+            for item in json.loads(out).get("nftables", []):
+                r = item.get("rule")
+                if not r or not r.get("comment"):
+                    continue
+                for e in r.get("expr", []):
+                    if "counter" in e:
+                        result[r["comment"]] = int(e["counter"].get("bytes", 0))
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    # ---- the 5-second loop
+    @classmethod
+    def tick(cls, clients):
+        with cls.tick_lock:
+            cls._tick(clients)
+
+    @classmethod
+    def _tick(cls, clients):
+        now = time.time()
+        leases = read_leases()
+        online = {c["mac"].lower(): c for c in clients}
+        ip_owner = {ip: mac for mac, (ip, _) in leases.items() if ip}
+        for mac, c in online.items():
+            if c.get("ip"):
+                ip_owner[c["ip"]] = mac
+
+        # counting rules for any device that has an address
+        for ip in sorted(set(ip_owner) - cls.counted):
+            ok = True
+            for direction, field in (("u", "saddr"), ("d", "daddr")):
+                rc, out = run(["nft", "add", "rule", "inet", NFT_DEV, "count", "ip", field, ip,
+                               "counter", "comment", '"%s %s"' % (direction, ip)])
+                ok = ok and rc == 0
+            if ok:
+                cls.counted.add(ip)
+
+        counters = cls._read_counters()
+        cfg = load_config()
+        devcfg = cfg.get("devices", {}) or {}
+        elapsed = max(1.0, now - cls.last_tick) if cls.last_tick else 5.0
+        with cls.lock:
+            deltas = {}
+            for comment, total in counters.items():
+                prev = cls.last.get(comment)
+                cls.last[comment] = total
+                if prev is None:
+                    prev = 0
+                d = total - prev if total >= prev else total
+                if d <= 0:
+                    continue
+                direction, _, ip = comment.partition(" ")
+                mac = ip_owner.get(ip)
+                if mac:
+                    deltas.setdefault(mac, [0, 0])[0 if direction == "u" else 1] += d
+            for mac in set(online) | set(deltas):
+                u = cls._entry(mac)
+                up, down = deltas.get(mac, (0, 0))
+                n = up + down
+                if n:
+                    u["day"] += n
+                    u["month"] += n
+                    u["total"] += n
+                    cls.changed = True
+                u["up"], u["down"] = int(up / elapsed), int(down / elapsed)
+                if mac in online:
+                    u["seen"] = int(now)
+                    u["ip"] = online[mac].get("ip") or u.get("ip", "")
+                    u["host"] = online[mac].get("name") or u.get("host", "")
+            for mac, u in cls.usage.items():
+                if mac not in online and mac not in deltas:
+                    u["up"] = u["down"] = 0
+            cls.last_tick = now
+
+            # who is cut off
+            block_macs = set()
+            for mac, dc in devcfg.items():
+                if not valid_mac(mac):
+                    continue
+                if dc.get("paused") or dc.get("blocked") or cls.over_limit(mac, dc):
+                    block_macs.add(mac)
+            block_ips = {ip for ip, mac in ip_owner.items() if mac in block_macs}
+            new = (frozenset(block_ips), frozenset(block_macs))
+            sync = new != cls.blocked_now
+            cls.blocked_now = new
+        if sync:
+            cls._sync_sets(new)
+        for mac, dc in devcfg.items():
+            if dc.get("blocked") and mac in online:
+                run(["iw", "dev", "wlan0", "station", "del", mac], timeout=5)
+                log("kicked blocked device", mac)
+        if cls.changed and now - cls.last_save > 60:
+            cls.save()
+
+    @classmethod
+    def over_limit(cls, mac, dc):
+        limit = int(dc.get("limit_mb") or 0)
+        if limit <= 0:
+            return False
+        u = cls.usage.get(mac)
+        if not u:
+            return False
+        period = dc.get("period") if dc.get("period") in PERIODS else "day"
+        return cls._used(u, period) >= limit * 1000 * 1000
+
+    @classmethod
+    def _used(cls, u, period):
+        day, month = cls._keys()
+        if period == "day":
+            return u.get("day", 0) if u.get("day_key") == day else 0
+        if period == "month":
+            return u.get("month", 0) if u.get("month_key") == month else 0
+        return u.get("total", 0)
+
+    @classmethod
+    def _sync_sets(cls, blocked):
+        ips, macs = blocked
+        script = "flush set inet %s block_ip\nflush set inet %s block_mac\n" % (NFT_DEV, NFT_DEV)
+        if ips:
+            script += "add element inet %s block_ip { %s }\n" % (NFT_DEV, ", ".join(sorted(ips)))
+        if macs and cls.ether_ok:
+            script += "add element inet %s block_mac { %s }\n" % (NFT_DEV, ", ".join(sorted(macs)))
+        rc, out = run(["nft", "-f", "-"], input_text=script)
+        if rc != 0:
+            log("block list update failed:", out.strip())
+            with cls.lock:
+                cls.blocked_now = (frozenset(), frozenset())   # retry next tick
+
+    # ---- reporting
+    @classmethod
+    def listing(cls):
+        cfg = load_config()
+        devcfg = cfg.get("devices", {}) or {}
+        online = {c["mac"].lower() for c in state.get("clients", [])}
+        out = []
+        with cls.lock:
+            macs = set(cls.usage) | {m for m in devcfg if valid_mac(m)}
+            for mac in macs:
+                u = cls._entry(mac) if mac in cls.usage else {}
+                dc = devcfg.get(mac, {})
+                period = dc.get("period") if dc.get("period") in PERIODS else "day"
+                limit = int(dc.get("limit_mb") or 0)
+                out.append({
+                    "mac": mac, "ip": u.get("ip", ""), "host": u.get("host", ""),
+                    "name": dc.get("name") or u.get("host") or "",
+                    "online": mac in online, "seen": int(u.get("seen", 0)),
+                    "up_rate": int(u.get("up", 0)) if mac in online else 0,
+                    "down_rate": int(u.get("down", 0)) if mac in online else 0,
+                    "today": cls._used(u, "day") if u else 0, "month": cls._used(u, "month") if u else 0,
+                    "total": int(u.get("total", 0)),
+                    "limit_mb": limit, "period": period, "used": cls._used(u, period) if u else 0,
+                    "paused": bool(dc.get("paused")), "blocked": bool(dc.get("blocked")),
+                    "over_limit": cls.over_limit(mac, dc) if u else False})
+        out.sort(key=lambda d: (not d["online"], -d["today"], d["name"] or d["mac"]))
+        return out
+
+    # ---- actions (admin page and iPhone app)
+    @classmethod
+    def action(cls, mac, action, name=None, limit_mb=None, period=None, source="admin page"):
+        mac = (mac or "").lower()
+        if not valid_mac(mac):
+            return "Unknown device."
+        if action == "kick":
+            run(["iw", "dev", "wlan0", "station", "del", mac], timeout=5)
+            log("kicked", mac, "by", source)
+            return None
+        if action == "reset":
+            with cls.lock:
+                if mac in cls.usage:
+                    u = cls._entry(mac)
+                    u["day"] = u["month"] = u["total"] = 0
+                    cls.changed = True
+            cls.save()
+            log("usage reset", mac, "by", source)
+            cls.tick(state.get("clients", []))   # lift a limit block right away
+            return None
+        with cfg_lock:
+            cfg = load_config()
+            devs = dict(cfg.get("devices", {}) or {})
+            dc = dict(devs.get(mac, {}))
+            if action == "pause":
+                dc["paused"] = True
+            elif action == "resume":
+                dc["paused"] = False
+            elif action == "block":
+                dc["blocked"] = True
+            elif action == "unblock":
+                dc["blocked"] = False
+            elif action == "rename":
+                dc["name"] = str(name or "").strip()[:40]
+            elif action == "limit":
+                try:
+                    lim = int(limit_mb or 0)
+                except (TypeError, ValueError):
+                    return "Limit must be a number of MB."
+                if not 0 <= lim <= 10_000_000:
+                    return "Limit is out of range."
+                if period not in PERIODS:
+                    return "Pick a limit period."
+                dc["limit_mb"], dc["period"] = lim, period
+            elif action == "forget":
+                devs.pop(mac, None)
+                cfg["devices"] = devs
+                save_config(cfg)
+                with cls.lock:
+                    cls.usage.pop(mac, None)
+                cls.save()
+                log("forgot", mac, "by", source)
+                return None
+            else:
+                return "Unknown action."
+            devs[mac] = dc
+            cfg["devices"] = devs
+            save_config(cfg)
+        log("device", mac, action, "by", source)
+        if action == "block":
+            run(["iw", "dev", "wlan0", "station", "del", mac], timeout=5)
+        cls.tick(state.get("clients", []))   # apply now, not in 5 s
+        return None
+
+
+def device_loop():
+    Devices.load()
+    Devices.setup()
+    while True:
+        try:
+            with lock:
+                clients = list(state.get("clients", []))
+            Devices.tick(clients)
+        except Exception as e:  # noqa: BLE001
+            log("device loop error:", e)
+        time.sleep(5)
 
 
 def status_payload():
     cfg = load_config()
+    devices = Devices.listing()
     with lock:
-        return {"ssid": cfg["ssid"], "band": cfg["band"], "channel": cfg.get("channel"), "hidden": cfg.get("hidden", False),
+        return {"devices": devices, "action_id": int(cfg.get("action_id", 0)),"ssid": cfg["ssid"], "band": cfg["band"], "channel": cfg.get("channel"), "hidden": cfg.get("hidden", False),
                 "version": cfg["version"], "phone": state["phone"], "proxy_ok": state["proxy_ok"],
                 "clients": state["clients"], "uptime": int(time.time() - state["started"]),
                 "portal_enabled": cfg.get("portal_enabled", False), "portal_hours": cfg.get("portal_hours", 12),
@@ -415,6 +770,24 @@ def phone_step(tunnels, last_check):
                 with cfg_lock:
                     c = load_config()
                     c["admin_version"] = int(wanted["admin_version"])
+                    save_config(c)
+        acts = wanted.get("actions")
+        if isinstance(acts, list):
+            done = int(load_config().get("action_id", 0))
+            todo = []
+            for a in acts:
+                try:
+                    if isinstance(a, dict) and int(a.get("id", 0)) > done:
+                        todo.append((int(a["id"]), a))
+                except (TypeError, ValueError):
+                    pass
+            for aid, a in sorted(todo, key=lambda t: t[0]):
+                err = Devices.action(a.get("mac"), a.get("action"), a.get("name"), a.get("limit_mb"),
+                                     a.get("period"), source="iPhone app")
+                msg = err or msg
+                with cfg_lock:
+                    c = load_config()
+                    c["action_id"] = max(int(c.get("action_id", 0)), aid)
                     save_config(c)
         wv = int(wanted.get("version", 0))
         if wv > int(load_config().get("version", 0)):
@@ -503,12 +876,79 @@ button.sec{background:#252a34}
 .dot{display:inline-block;width:10px;height:10px;border-radius:5px;margin-right:8px}
 .ok{background:#30c75a}.bad{background:#f5b040}.dim{color:#9ba1ab;font-size:14px}.err{color:#ff5a52}.good{color:#30c75a}
 .row{display:flex;justify-content:space-between;align-items:center}
+.dev{border-top:1px solid #262a33;padding:12px 0}.dev:first-of-type{border-top:0}
+.btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.btns form{margin:0}
+.btns button,.mini button{width:auto;margin:0;padding:7px 12px;font-size:14px;font-weight:500}
+.mini{display:flex;gap:6px;margin-top:8px}.mini input,.mini select{padding:7px;font-size:14px}
+.red{background:#c9403a}.tag{font-size:12px;padding:2px 7px;border-radius:6px;background:#252a34;margin-left:6px}
+.tag.p{background:#6b5310}.tag.b{background:#6b1f1b}.tag.l{background:#6b3510}
+details summary{cursor:pointer;color:#3b8bff;font-size:14px;margin-top:8px}
 </style>"""
 
 
 def page(title, body):
     return ("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>%s</title>%s</head><body>%s</body></html>" % (html.escape(title), STYLE, body))
+
+
+PERIOD_LABEL = {"day": "per day", "month": "per month", "total": "in total"}
+
+
+def devices_card(csrf):
+    e = html.escape
+    devs = Devices.listing()
+    if not devs:
+        return "<div class=card><h3>Devices</h3><p class=dim>No devices have joined yet.</p></div>"
+    rows = []
+    for d in devs:
+        mac = e(d["mac"])
+        hidden = csrf + "<input type=hidden name=mac value='%s'>" % mac
+
+        def btn(action, label, cls="sec"):
+            return ("<form method=post action=/device>%s<input type=hidden name=action value=%s>"
+                    "<button class=%s>%s</button></form>" % (hidden, action, cls, label))
+        tags = ""
+        if d["blocked"]:
+            tags += "<span class='tag b'>Blocked</span>"
+        elif d["paused"]:
+            tags += "<span class='tag p'>Paused</span>"
+        if d["over_limit"]:
+            tags += "<span class='tag l'>Limit reached</span>"
+        if d["limit_mb"]:
+            lim = "Limit %s %s, used %s" % (fmt_bytes(d["limit_mb"] * 1000 * 1000), PERIOD_LABEL[d["period"]], fmt_bytes(d["used"]))
+        else:
+            lim = "No data limit"
+        speed = ("&darr; %s/s &nbsp;&uarr; %s/s" % (fmt_bytes(d["down_rate"]), fmt_bytes(d["up_rate"]))) if d["online"] else             ("last seen " + time.strftime("%b %d %H:%M", time.localtime(d["seen"])) if d["seen"] else "offline")
+        buttons = [btn("resume", "Resume") if d["paused"] else btn("pause", "Pause data")]
+        if d["online"]:
+            buttons.append(btn("kick", "Disconnect"))
+        buttons.append(btn("unblock", "Unblock") if d["blocked"] else btn("block", "Block", "red"))
+        sel = lambda p: "selected" if d["period"] == p else ""
+        rows.append("""<div class=dev>
+<div class=row><div><span class="dot %(oc)s"></span><b>%(name)s</b>%(tags)s</div><div class=dim>%(ip)s</div></div>
+<div class=dim style="margin-top:4px">%(speed)s</div>
+<div class=dim>Today %(today)s &middot; This month %(month)s &middot; Total %(total)s</div>
+<div class=dim>%(lim)s</div>
+<div class=btns>%(buttons)s</div>
+<details><summary>Limit, rename, reset</summary>
+<form class=mini method=post action=/device>%(hidden)s<input type=hidden name=action value=limit>
+<input name=limit_mb value="%(limit)s" inputmode=numeric placeholder="MB (0 = none)" style="width:110px">
+<select name=period><option value=day %(sd)s>per day</option><option value=month %(sm)s>per month</option><option value=total %(st)s>in total</option></select>
+<button>Set limit</button></form>
+<form class=mini method=post action=/device>%(hidden)s<input type=hidden name=action value=rename>
+<input name=name value="%(rawname)s" maxlength=40 placeholder="Name"><button>Rename</button></form>
+<div class=btns>%(reset)s%(forget)s</div>
+<div class=dim>%(mac)s</div>
+</details></div>""" % {
+            "oc": "ok" if d["online"] else "bad", "name": e(d["name"] or "Unknown device"), "tags": tags,
+            "ip": e(d["ip"]), "speed": speed, "today": fmt_bytes(d["today"]), "month": fmt_bytes(d["month"]),
+            "total": fmt_bytes(d["total"]), "lim": lim, "buttons": "".join(buttons), "hidden": hidden,
+            "limit": d["limit_mb"] or "", "sd": sel("day"), "sm": sel("month"), "st": sel("total"),
+            "rawname": e(d["name"]), "reset": btn("reset", "Reset usage"),
+            "forget": "" if d["online"] else btn("forget", "Forget device"), "mac": mac})
+    return ("<div class=card><div class=row><h3>Devices</h3><a href=/ style='color:#3b8bff;font-size:14px'>Refresh</a></div>"
+            "<p class=dim>Pause stops a device's internet but keeps it on the Wi-Fi. Block kicks it off and keeps it off. "
+            "Limits cut the device off when it reaches the amount.</p>%s</div>" % "".join(rows))
 
 
 class Admin(BaseHTTPRequestHandler):
@@ -585,14 +1025,14 @@ class Admin(BaseHTTPRequestHandler):
         st = status_payload()
         e = html.escape
         csrf = "<input type=hidden name=csrf value='%s'>" % s["csrf"]
-        clients = "".join("<div class=dim>%s %s</div>" % (e(c["name"] or "device"), e(c["ip"])) for c in st["clients"])
         body = """
 <div class=row><h2>Pi Router</h2><form method=post action=/logout>%(csrf)s<button class=sec style="width:auto;padding:8px 14px;margin:0">Log out</button></form></div>
 %(note)s
 <div class=card><h3>Status</h3>
 <div><span class="dot %(pc)s"></span>%(pt)s</div>
 <div style="margin-top:6px"><span class="dot %(xc)s"></span>%(xt)s</div>
-<div class=dim style="margin-top:6px">%(n)d device(s) connected</div>%(clients)s%(smsg)s</div>
+<div class=dim style="margin-top:6px">%(n)d device(s) connected</div>%(smsg)s</div>
+%(devices)s
 
 <form class=card method=post action=/save/wifi>%(csrf)s<h3>Wi-Fi</h3>
 <label>Network name</label><input name=ssid value="%(ssid)s" maxlength=32>
@@ -624,7 +1064,7 @@ class Admin(BaseHTTPRequestHandler):
        "pc": "ok" if st["phone"] else "bad", "pt": "iPhone connected" if st["phone"] else "No iPhone on USB",
        "xc": "ok" if st["proxy_ok"] else "bad",
        "xt": "Internet through iPhone working" if st["proxy_ok"] else "No internet from the iPhone yet",
-       "n": len(st["clients"]), "clients": clients,
+       "n": len(st["clients"]), "devices": devices_card(csrf),
        "smsg": ("<p class=err>%s</p>" % e(st["message"])) if st["message"] else "",
        "ssid": e(cfg["ssid"]), "wpw": e(cfg["password"]),
        "bg": "selected" if cfg["band"] == "bg" else "", "a": "selected" if cfg["band"] == "a" else "",
@@ -690,6 +1130,10 @@ class Admin(BaseHTTPRequestHandler):
                 return self.settings_page(s, "Hours must be a number.")
             err = update_settings(new, "admin page")
             return self.settings_page(s, err or "", "" if err else "Welcome page saved.")
+        if self.path == "/device":
+            err = Devices.action(f.get("mac"), f.get("action"), name=f.get("name"),
+                                 limit_mb=f.get("limit_mb") or 0, period=f.get("period"))
+            return self.settings_page(s, err or "", "" if err else "Done.")
         if self.path == "/save/admin":
             if Lockout.locked_for(self.ip()):
                 return self.settings_page(s, "Too many wrong passwords. Wait a few minutes.")
@@ -879,6 +1323,14 @@ def init_admin():
 
 
 def main():
+    import signal
+
+    def stop(*_):
+        try:
+            Devices.save()
+        finally:
+            os._exit(0)
+    signal.signal(signal.SIGTERM, stop)
     cfg = load_config()
     if not os.path.exists(CONFIG):
         save_config(cfg)
@@ -887,6 +1339,7 @@ def main():
         log(err)
         state["message"] = err
     threading.Thread(target=phone_loop, daemon=True).start()
+    threading.Thread(target=device_loop, daemon=True).start()
     threading.Thread(target=serve_portal, daemon=True).start()
     serve_admin()
 

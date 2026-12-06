@@ -8,6 +8,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 statusSection
+                devicesSection
                 sharingSection
                 wifiSection
                 portalSection
@@ -31,18 +32,6 @@ struct ContentView: View {
                     title: s.proxy_ok == true ? "Sharing your 5G" : "The Pi can't reach the 5G proxy",
                     detail: s.proxy_ok == true ? nil :
                         (model.builtInProxy ? "Check the built-in sharing below." : "Open Hiddify and tap connect."))
-                HStack {
-                    Text("Devices on the Wi-Fi")
-                    Spacer()
-                    Text("\(s.clients?.count ?? 0)").foregroundStyle(.secondary)
-                }
-                ForEach(s.clients ?? [], id: \.self) { c in
-                    HStack {
-                        Text(c.name.isEmpty ? "Device" : c.name)
-                        Spacer()
-                        Text(c.ip).foregroundStyle(.secondary).font(.footnote.monospaced())
-                    }
-                }
                 if let up = s.uptime {
                     HStack {
                         Text("Pi running for")
@@ -72,6 +61,29 @@ struct ContentView: View {
     private func duration(_ s: Int) -> String {
         let h = s / 3600, m = (s % 3600) / 60
         return h > 0 ? "\(h) h \(m) min" : "\(m) min"
+    }
+
+    // MARK: Devices
+
+    @ViewBuilder private var devicesSection: some View {
+        if model.connected, let devices = model.status?.devices {
+            Section {
+                if devices.isEmpty {
+                    Text("No devices have joined yet.").foregroundStyle(.secondary)
+                }
+                ForEach(devices) { d in
+                    NavigationLink {
+                        DeviceDetailView(mac: d.mac)
+                    } label: {
+                        DeviceRow(device: d)
+                    }
+                }
+            } header: {
+                Text("Devices (\(devices.filter { $0.online == true }.count) online)")
+            } footer: {
+                Text("Tap a device to see its data use, pause it, set a data limit or block it. Amounts shown are today's.")
+            }
+        }
     }
 
     // MARK: 5G sharing
