@@ -104,7 +104,7 @@ def validate(cfg):
         return "Band must be 2.4 GHz or 5 GHz."
     try:
         if not 1 <= int(cfg.get("hiddify_port")) <= 65535:
-            return "Hiddify port must be 1-65535."
+            return "Phone proxy port must be 1-65535."
         if not 1 <= int(cfg.get("portal_hours")) <= 720:
             return "Portal time must be 1-720 hours."
     except (TypeError, ValueError):
@@ -397,9 +397,9 @@ def phone_step(tunnels, last_check):
         ok = socks_check(PROXY_PORT)
         with lock:
             if ok != state["proxy_ok"]:
-                log("Hiddify reachable" if ok else "Hiddify not answering")
+                log("phone proxy reachable" if ok else "phone proxy not answering")
             state["proxy_ok"] = ok
-            state["message"] = "" if ok else "iPhone found, but Hiddify isn't answering. Open Hiddify and connect."
+            state["message"] = "" if ok else "iPhone found, but its 5G proxy isn't answering. Open the Pi Router app (or Hiddify) on the phone."
 
     # Settings from the iPhone app (it only answers while open). The USB link to a phone that
     # trusted this Pi is the authority here, so the app can also set the admin password.
@@ -599,7 +599,7 @@ class Admin(BaseHTTPRequestHandler):
 <label>Wi-Fi password</label><input name=password value="%(wpw)s" minlength=8 maxlength=63>
 <label>Band</label><select name=band><option value=bg %(bg)s>2.4 GHz (reaches further)</option><option value=a %(a)s>5 GHz (faster, shorter range)</option></select>
 <label><input type=checkbox name=hidden %(hid)s>Hide the network name</label>
-<label>Hiddify mixed port</label><input name=hiddify_port value="%(port)s" inputmode=numeric>
+<label>Phone proxy port (Pi Router app or Hiddify)</label><input name=hiddify_port value="%(port)s" inputmode=numeric>
 <button>Save Wi-Fi</button><p class=dim>Saving restarts the Wi-Fi; reconnect with the new name/password.</p></form>
 
 <form class=card method=post action=/save/portal>%(csrf)s<h3>Welcome page</h3>
@@ -670,7 +670,7 @@ class Admin(BaseHTTPRequestHandler):
             try:
                 new["hiddify_port"] = int(f.get("hiddify_port") or PROXY_PORT)
             except ValueError:
-                return self.settings_page(s, "Hiddify port must be a number.")
+                return self.settings_page(s, "Phone proxy port must be a number.")
             cfg = load_config()
             cfg.update(new)
             err = validate(cfg)

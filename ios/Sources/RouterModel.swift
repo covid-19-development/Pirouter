@@ -54,6 +54,15 @@ final class RouterModel: ObservableObject {
     @Published var newAdmin = ""
     @Published var newAdmin2 = ""
     @Published var keepAwake = true { didSet { applyIdleTimer() } }
+    /// Share 5G from this app (built-in proxy) instead of needing Hiddify.
+    @Published var builtInProxy = RouterModel.flag("builtInProxy", true) {
+        didSet { UserDefaults.standard.set(builtInProxy, forKey: "builtInProxy"); updateProxy() }
+    }
+    /// Keep running after you leave the app (silent audio).
+    @Published var runInBackground = RouterModel.flag("runInBackground", true) {
+        didSet { UserDefaults.standard.set(runInBackground, forKey: "runInBackground"); updateBackground() }
+    }
+    @Published private(set) var proxyState = "off"
 
     // State
     @Published private(set) var status: PiStatus?
@@ -66,6 +75,9 @@ final class RouterModel: ObservableObject {
     @Published var now = Date()
 
     private let server = LocalServer()
+    private let proxy = ProxyServer()
+    private let keepAlive = KeepAlive()
+    private var serverRunning = false
     private var loading = false
     private var active = false
     private var pendingVersion = 0
@@ -80,9 +92,30 @@ final class RouterModel: ObservableObject {
         server.onState = { [weak self] s in
             Task { @MainActor in self?.serverState = s }
         }
+        proxy.onState = { [weak self] s in
+            Task { @MainActor in self?.proxyState = s }
+        }
         ticker = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.now = Date() }
         }
+        updateProxy()
+        updateBackground()
+    }
+
+    nonisolated private static func flag(_ key: String, _ fallback: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? fallback
+    }
+
+    /// Port the built-in proxy listens on; follows the Pi's "phone proxy port" setting.
+    private var proxyPort: UInt16 {
+        let v = UserDefaults.standard.integer(forKey: "proxyPort")
+        return (1...65535).contains(v) ? UInt16(v) : 12334
+    }
+
+    private func setProxyPort(_ port: Int) {
+        guard (1...65535).contains(port), port != Int(proxyPort) else { return }
+        UserDefaults.standard.set(port, forKey: "proxyPort")
+        updateProxy()
     }
 
     var connected: Bool {
@@ -92,8 +125,30 @@ final class RouterModel: ObservableObject {
 
     func scene(active isActive: Bool) {
         active = isActive
-        if isActive { server.start() } else { server.stop() }
+        if isActive {
+            startServer()
+            updateProxy()
+            keepAlive.resume()
+        } else if !(runInBackground && keepAlive.running) {
+            server.stop()
+            serverRunning = false
+        }
         applyIdleTimer()
+    }
+
+    private func startServer() {
+        if !serverRunning || serverState != "ready" {
+            server.start()
+            serverRunning = true
+        }
+    }
+
+    private func updateProxy() {
+        if builtInProxy { proxy.ensure(port: proxyPort) } else { proxy.stop() }
+    }
+
+    private func updateBackground() {
+        if runInBackground { keepAlive.start() } else { keepAlive.stop() }
     }
 
     private func applyIdleTimer() {
@@ -143,7 +198,7 @@ final class RouterModel: ObservableObject {
         if let v = s.hidden { hidden = v }
         if let v = s.portal_enabled { portalEnabled = v }
         if let v = s.portal_hours { portalHours = String(v) }
-        if let v = s.hiddify_port { hiddifyPort = String(v) }
+        if let v = s.hiddify_port { hiddifyPort = String(v); setProxyPort(v) }
         loading = false
     }
 
@@ -153,7 +208,7 @@ final class RouterModel: ObservableObject {
         let name = ssid.trimmingCharacters(in: .whitespaces)
         guard (1...32).contains(name.utf8.count) else { return setNote("Network name must be 1-32 characters.", error: true) }
         guard (8...63).contains(wifiPassword.count) else { return setNote("Wi-Fi password must be 8-63 characters.", error: true) }
-        guard let port = Int(hiddifyPort), (1...65535).contains(port) else { return setNote("Hiddify port must be a number from 1 to 65535.", error: true) }
+        guard let port = Int(hiddifyPort), (1...65535).contains(port) else { return setNote("Proxy port must be a number from 1 to 65535.", error: true) }
         guard let hours = Int(portalHours), (1...720).contains(hours) else { return setNote("Welcome page hours must be 1-720.", error: true) }
         if !newAdmin.isEmpty || !newAdmin2.isEmpty {
             guard newAdmin == newAdmin2 else { return setNote("The two admin passwords don't match.", error: true) }
@@ -171,6 +226,7 @@ final class RouterModel: ObservableObject {
         }
         pendingVersion = version
         publish(w)
+        setProxyPort(port)
         newAdmin = ""
         newAdmin2 = ""
         sending = true
