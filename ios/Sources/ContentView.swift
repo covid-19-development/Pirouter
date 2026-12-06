@@ -1,44 +1,72 @@
 import SwiftUI
 
+/// Two tabs: the router (the Pi's own pages, so new features come with Pi updates) and this iPhone
+/// (the parts that must run on the phone: 5G sharing and staying awake).
 struct ContentView: View {
     @EnvironmentObject var model: RouterModel
-    @State private var showWifiPassword = false
+
+    var body: some View {
+        TabView {
+            RouterTab()
+                .tabItem { Label("Router", systemImage: "wifi.router") }
+            PhoneTab()
+                .tabItem { Label("This iPhone", systemImage: "iphone") }
+        }
+    }
+}
+
+struct RouterTab: View {
+    @EnvironmentObject var model: RouterModel
+
+    var body: some View {
+        NavigationStack {
+            RouterWebView(url: model.pages.url, token: model.pages.token, reloadTick: model.reloadTick)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle("Pi Router")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Circle()
+                            .fill(model.bridgeConnected ? Color.green : Color.orange)
+                            .frame(width: 10, height: 10)
+                            .accessibilityLabel(model.bridgeConnected ? "Connected to the Pi" : "Not connected")
+                    }
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button { model.reloadPages() } label: { Image(systemName: "arrow.clockwise") }
+                    }
+                }
+        }
+    }
+}
+
+struct PhoneTab: View {
+    @EnvironmentObject var model: RouterModel
 
     var body: some View {
         NavigationStack {
             Form {
                 statusSection
-                devicesSection
                 sharingSection
-                wifiSection
-                portalSection
-                adminSection
-                advancedSection
-                applySection
+                Section {
+                    Toggle("Keep screen on while open", isOn: $model.keepAwake)
+                } header: {
+                    Text("Screen")
+                }
             }
-            .navigationTitle("Pi Router")
+            .navigationTitle("This iPhone")
         }
     }
 
-    // MARK: Status
-
     private var statusSection: some View {
         Section {
-            row(ok: model.connected,
-                title: model.connected ? "Connected to the Pi" : "Waiting for the Pi",
-                detail: model.connected ? nil : "Plug the Pi into this iPhone and keep this app open.")
-            if model.connected, let s = model.status {
+            row(ok: model.connected || model.bridgeConnected,
+                title: (model.connected || model.bridgeConnected) ? "Connected to the Pi" : "Waiting for the Pi",
+                detail: (model.connected || model.bridgeConnected) ? nil : "Plug the Pi into this iPhone with a data cable.")
+            if let s = model.status, model.connected {
                 row(ok: s.proxy_ok == true,
                     title: s.proxy_ok == true ? "Sharing your 5G" : "The Pi can't reach the 5G proxy",
                     detail: s.proxy_ok == true ? nil :
-                        (model.builtInProxy ? "Check the built-in sharing below." : "Open Hiddify and tap connect."))
-                if let up = s.uptime {
-                    HStack {
-                        Text("Pi running for")
-                        Spacer()
-                        Text(duration(up)).foregroundStyle(.secondary)
-                    }
-                }
+                        (model.builtInProxy ? "Check 5G sharing below." : "Open Hiddify and tap connect."))
                 if let m = s.message, !m.isEmpty {
                     Text(m).foregroundStyle(.orange).font(.footnote)
                 }
@@ -47,46 +75,6 @@ struct ContentView: View {
             Text("Status")
         }
     }
-
-    private func row(ok: Bool, title: String, detail: String?) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Circle().fill(ok ? Color.green : Color.orange).frame(width: 10, height: 10).padding(.top, 6)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                if let d = detail { Text(d).font(.footnote).foregroundStyle(.secondary) }
-            }
-        }
-    }
-
-    private func duration(_ s: Int) -> String {
-        let h = s / 3600, m = (s % 3600) / 60
-        return h > 0 ? "\(h) h \(m) min" : "\(m) min"
-    }
-
-    // MARK: Devices
-
-    @ViewBuilder private var devicesSection: some View {
-        if model.connected, let devices = model.status?.devices {
-            Section {
-                if devices.isEmpty {
-                    Text("No devices have joined yet.").foregroundStyle(.secondary)
-                }
-                ForEach(devices) { d in
-                    NavigationLink {
-                        DeviceDetailView(mac: d.mac)
-                    } label: {
-                        DeviceRow(device: d)
-                    }
-                }
-            } header: {
-                Text("Devices (\(devices.filter { $0.online == true }.count) online)")
-            } footer: {
-                Text("Tap a device to see its data use, pause it, set a data limit or block it. Amounts shown are today's.")
-            }
-        }
-    }
-
-    // MARK: 5G sharing
 
     private var sharingSection: some View {
         Section {
@@ -110,120 +98,17 @@ struct ContentView: View {
         } footer: {
             Text(model.builtInProxy
                  ? "No Hiddify needed. With background on, the Pi stays online after you leave this app or lock the phone (it plays silence to stay awake, which uses a little battery). If you swipe the app away, sharing stops."
-                 : "Using Hiddify: keep Hiddify connected with its mixed port set to the proxy port in Advanced.")
+                 : "Using Hiddify: keep Hiddify connected with its mixed port set to the phone proxy port (change it on the Router tab).")
         }
     }
 
-    // MARK: Settings
-
-    private var wifiSection: some View {
-        Section {
-            TextField("Network name", text: $model.ssid)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            HStack {
-                if showWifiPassword {
-                    TextField("Wi-Fi password", text: $model.wifiPassword)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } else {
-                    SecureField("Wi-Fi password", text: $model.wifiPassword)
-                }
-                Button {
-                    showWifiPassword.toggle()
-                } label: {
-                    Image(systemName: showWifiPassword ? "eye.slash" : "eye")
-                }
-                .buttonStyle(.borderless)
+    private func row(ok: Bool, title: String, detail: String?) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Circle().fill(ok ? Color.green : Color.orange).frame(width: 10, height: 10).padding(.top, 6)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let d = detail { Text(d).font(.footnote).foregroundStyle(.secondary) }
             }
-            Picker("Band", selection: $model.band) {
-                Text("2.4 GHz").tag("bg")
-                Text("5 GHz").tag("a")
-            }
-            .pickerStyle(.segmented)
-            Toggle("Hide the network name", isOn: $model.hidden)
-        } header: {
-            Text("Wi-Fi")
-        } footer: {
-            Text("2.4 GHz reaches further; 5 GHz is faster up close. Changing the name or password disconnects everyone until they rejoin.")
         }
-    }
-
-    private var portalSection: some View {
-        Section {
-            Toggle("Show the welcome page", isOn: $model.portalEnabled)
-            HStack {
-                Text("Let devices online for")
-                Spacer()
-                TextField("12", text: $model.portalHours)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 60)
-                Text("hours").foregroundStyle(.secondary)
-            }
-        } header: {
-            Text("Welcome page")
-        } footer: {
-            Text("New devices see the welcome page (the game, or your uploaded site) and tap Continue to get online. Upload your own site from the admin page.")
-        }
-    }
-
-    private var adminSection: some View {
-        Section {
-            SecureField("New admin password", text: $model.newAdmin)
-                .textContentType(.newPassword)
-            SecureField("New admin password again", text: $model.newAdmin2)
-                .textContentType(.newPassword)
-        } header: {
-            Text("Admin page password")
-        } footer: {
-            Text("For logging in at https://10.42.0.1 from a laptop or another phone. Leave empty to keep the current one. Changing it logs everyone out.")
-        }
-    }
-
-    private var advancedSection: some View {
-        Section {
-            HStack {
-                Text("Proxy port")
-                Spacer()
-                TextField("12334", text: $model.hiddifyPort)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 80)
-            }
-            Toggle("Keep screen on while open", isOn: $model.keepAwake)
-        } header: {
-            Text("Advanced")
-        }
-    }
-
-    private var applySection: some View {
-        Section {
-            Button {
-                hideKeyboard()
-                model.apply()
-            } label: {
-                HStack {
-                    Spacer()
-                    Text(model.sending ? "Sending..." : "Save to Pi").bold()
-                    Spacer()
-                }
-            }
-            .disabled(model.sending)
-            if model.dirty && !model.sending {
-                Button("Discard changes", role: .destructive) { model.discardEdits() }
-            }
-            if !model.note.isEmpty {
-                Text(model.note)
-                    .font(.footnote)
-                    .foregroundStyle(model.noteIsError ? Color.red : Color.green)
-            }
-        } footer: {
-            Text("The Pi picks up changes within a few seconds while this app is running.")
-        }
-    }
-
-    private func hideKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }

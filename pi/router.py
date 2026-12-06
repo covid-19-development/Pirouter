@@ -45,6 +45,7 @@ AP_NET = "10.42.0.0/24"
 PROXY_PORT = 12334
 APP_PHONE_PORT = 12450
 APP_LOCAL_PORT = 12451
+APPUI_PORT = 8088          # app pages, localhost only; reached through the USB bridge
 ADMIN_PORT = 443
 PORTAL_PORT = 80
 MAX_UPLOAD = 25 * 1024 * 1024
@@ -240,11 +241,11 @@ def apply_portal(cfg):
     rules = """
 table inet %(t)s {
   set allowed { type ipv4_addr; flags timeout; }
-  chain pre {
+  chain portalnat {
     type nat hook prerouting priority dstnat - 5; policy accept;
     iifname "wlan0" ip saddr != @allowed ip daddr != %(ip)s tcp dport 80 redirect to :%(pp)d
   }
-  chain fwd {
+  chain portalfilter {
     type filter hook forward priority filter - 5; policy accept;
     iifname "wlan0" ip saddr != @allowed drop
   }
@@ -389,13 +390,13 @@ class Devices:
 table inet %(t)s {
   set block_ip { type ipv4_addr; }
   set block_mac { type ether_addr; }
-  chain fwd {
+  chain devfilter {
     type filter hook forward priority filter - 10; policy accept;
 %(ether)s    ip saddr @block_ip drop
     ip daddr @block_ip drop
-    jump count
+    jump devusage
   }
-  chain count {
+  chain devusage {
   }
 }
 """
@@ -451,7 +452,7 @@ table inet %(t)s {
 
     @staticmethod
     def _read_counters():
-        rc, out = run(["nft", "-j", "list", "chain", "inet", NFT_DEV, "count"], timeout=8)
+        rc, out = run(["nft", "-j", "list", "chain", "inet", NFT_DEV, "devusage"], timeout=8)
         result = {}
         if rc != 0:
             return result
@@ -487,7 +488,7 @@ table inet %(t)s {
         for ip in sorted(set(ip_owner) - cls.counted):
             ok = True
             for direction, field in (("u", "saddr"), ("d", "daddr")):
-                rc, out = run(["nft", "add", "rule", "inet", NFT_DEV, "count", "ip", field, ip,
+                rc, out = run(["nft", "add", "rule", "inet", NFT_DEV, "devusage", "ip", field, ip,
                                "counter", "comment", '"%s %s"' % (direction, ip)])
                 ok = ok and rc == 0
             if ok:
@@ -952,6 +953,7 @@ def devices_card(csrf):
 
 
 class Admin(BaseHTTPRequestHandler):
+    is_app = False         # AppUI (pages shown inside the iPhone app) sets this
     server_version = "PiRouter"
     sys_version = ""
     timeout = 20          # drop connections that stall (including half-done TLS handshakes)
@@ -1026,7 +1028,7 @@ class Admin(BaseHTTPRequestHandler):
         e = html.escape
         csrf = "<input type=hidden name=csrf value='%s'>" % s["csrf"]
         body = """
-<div class=row><h2>Pi Router</h2><form method=post action=/logout>%(csrf)s<button class=sec style="width:auto;padding:8px 14px;margin:0">Log out</button></form></div>
+%(header)s
 %(note)s
 <div class=card><h3>Status</h3>
 <div><span class="dot %(pc)s"></span>%(pt)s</div>
@@ -1055,11 +1057,13 @@ class Admin(BaseHTTPRequestHandler):
 <input type=file name=site accept=.zip><button>Upload</button></form>
 
 <form class=card method=post action=/save/admin>%(csrf)s<h3>Admin password</h3>
-<label>Current password</label><input type=password name=current autocomplete=current-password>
-<label>New password</label><input type=password name=new minlength=8 autocomplete=new-password>
+%(current)s<label>New password</label><input type=password name=new minlength=8 autocomplete=new-password>
 <label>New password again</label><input type=password name=new2 minlength=8 autocomplete=new-password>
 <button>Change admin password</button></form>
 """ % {"csrf": csrf,
+       "header": "" if self.is_app else ("<div class=row><h2>Pi Router</h2><form method=post action=/logout>%s<button class=sec "
+                 "style=\"width:auto;padding:8px 14px;margin:0\">Log out</button></form></div>" % csrf),
+       "current": "" if self.is_app else "<label>Current password</label><input type=password name=current autocomplete=current-password>",
        "note": ("<p class=err>%s</p>" % e(msg)) if msg else (("<p class=good>%s</p>" % e(ok)) if ok else ""),
        "pc": "ok" if st["phone"] else "bad", "pt": "iPhone connected" if st["phone"] else "No iPhone on USB",
        "xc": "ok" if st["proxy_ok"] else "bad",
@@ -1137,7 +1141,7 @@ class Admin(BaseHTTPRequestHandler):
         if self.path == "/save/admin":
             if Lockout.locked_for(self.ip()):
                 return self.settings_page(s, "Too many wrong passwords. Wait a few minutes.")
-            if not check_password(f.get("current", "")):
+            if not self.is_app and not check_password(f.get("current", "")):
                 Lockout.fail(self.ip())
                 return self.settings_page(s, "Current password is wrong.")
             if f.get("new", "") != f.get("new2", ""):
@@ -1145,6 +1149,8 @@ class Admin(BaseHTTPRequestHandler):
             err = set_admin_password(f.get("new", ""))
             if err:
                 return self.settings_page(s, err)
+            if self.is_app:
+                return self.settings_page(s, "", "Admin password changed. Everyone logged in on the web page was logged out.")
             return self.redirect("/", [("Set-Cookie", "sid=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict")])
         self.send(404, "Not found")
 
@@ -1187,6 +1193,134 @@ class Admin(BaseHTTPRequestHandler):
             return self.settings_page(s, err)
         update_settings({"portal_site": "custom"}, "upload")
         self.settings_page(s, "", "Site uploaded and selected.")
+
+
+APP_SESSION = {"csrf": secrets.token_urlsafe(24), "exp": float("inf")}
+
+
+class AppUI(Admin):
+    """The admin pages for the iPhone app. Listens on 127.0.0.1 only, so the only way in is the
+    USB bridge to the app (the USB link to a phone that trusted this Pi is the authority)."""
+    is_app = True
+
+    def session(self):
+        return "app", APP_SESSION
+
+    def same_origin(self):
+        return True
+
+    def ip(self):
+        return "iphone-app"
+
+
+class Bridge:
+    """Carries the iPhone app's page requests to AppUI.
+
+    The phone can't open connections to the Pi over USB, so the Pi dials the app
+    (127.0.0.1:12451 -> phone:12450 via iproxy), sends "GET /bridge", and keeps the socket open.
+    Then each line is JSON. App -> Pi: {"id","method","path","headers","body"(base64)} or {"pong"}.
+    Pi -> App: {"id","status","headers","body"(base64)} or {"ping"}.
+    """
+    MAX_BODY = MAX_UPLOAD + 65536
+    connected = False
+
+    @classmethod
+    def loop(cls):
+        while True:
+            if state.get("phone_paired"):
+                try:
+                    cls.session()
+                except Exception as e:  # noqa: BLE001
+                    if cls.connected:
+                        log("app bridge closed:", e)
+            cls.connected = False
+            time.sleep(2)
+
+    @classmethod
+    def session(cls):
+        sock = socket.create_connection(("127.0.0.1", APP_LOCAL_PORT), timeout=5)
+        try:
+            sock.sendall(b"GET /bridge HTTP/1.1\r\nHost: pirouter\r\n\r\n")
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("app closed")
+                buf += chunk
+                if len(buf) > 65536:
+                    raise ConnectionError("bad reply")
+            head, _, buf = buf.partition(b"\r\n\r\n")
+            if b" 200" not in head.split(b"\r\n", 1)[0]:
+                raise ConnectionError("app refused bridge")
+            wlock = threading.Lock()
+            cls.connected = True
+            log("app bridge connected")
+            sock.settimeout(5)
+            last_rx, last_ping = time.time(), 0.0
+            while True:
+                now = time.time()
+                if now - last_ping >= 15:          # the app answers with {"pong"}
+                    with wlock:
+                        sock.sendall(b'{"ping":1}\n')
+                    last_ping = now
+                if now - last_rx > 45:
+                    raise ConnectionError("app stopped answering")
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    try:
+                        msg = json.loads(line) if line.strip() else None
+                    except ValueError:
+                        msg = None
+                    if isinstance(msg, dict) and "id" in msg:
+                        threading.Thread(target=cls.serve, args=(sock, wlock, msg), daemon=True).start()
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    raise ConnectionError("app closed")
+                buf += chunk
+                last_rx = time.time()
+                if len(buf) > cls.MAX_BODY * 2:
+                    raise ConnectionError("request too big")
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @classmethod
+    def serve(cls, sock, wlock, msg):
+        import http.client
+        rid = msg.get("id")
+        try:
+            body = base64.b64decode(msg.get("body") or "")
+            method = str(msg.get("method") or "GET").upper()
+            path = str(msg.get("path") or "/")
+            if not path.startswith("/") or method not in ("GET", "POST", "HEAD"):
+                raise ValueError("bad request")
+            headers = {}
+            for k, v in (msg.get("headers") or {}).items():
+                if k.lower() in ("content-type", "accept", "accept-language"):
+                    headers[k] = str(v)
+            conn = http.client.HTTPConnection("127.0.0.1", APPUI_PORT, timeout=60)
+            conn.request(method, path, body=body if method == "POST" else None, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            out = {"id": rid, "status": resp.status,
+                   "headers": {k: v for k, v in resp.getheaders()
+                               if k.lower() in ("content-type", "location", "cache-control")},
+                   "body": base64.b64encode(data).decode()}
+            conn.close()
+        except Exception as e:  # noqa: BLE001
+            out = {"id": rid, "status": 502, "headers": {"Content-Type": "text/plain"},
+                   "body": base64.b64encode(("Pi error: %s" % e).encode()).decode()}
+        line = (json.dumps(out) + "\n").encode()
+        try:
+            with wlock:
+                sock.sendall(line)
+        except OSError:
+            pass
 
 
 def install_site(data):
@@ -1305,6 +1439,12 @@ def serve_admin():
     srv.serve_forever()
 
 
+def serve_appui():
+    srv = ThreadingHTTPServer(("127.0.0.1", APPUI_PORT), AppUI)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
 def serve_portal():
     srv = ThreadingHTTPServer(("0.0.0.0", PORTAL_PORT), Portal)
     srv.daemon_threads = True
@@ -1322,6 +1462,27 @@ def init_admin():
     print("ADMIN PASSWORD: " + pw)
 
 
+DNS_CONF = "/etc/NetworkManager/conf.d/pirouter-dns.conf"
+
+
+def ensure_own_dns():
+    want = "[global-dns-domain-*]\nservers=1.1.1.1,8.8.8.8\n"
+    try:
+        with open(DNS_CONF) as f:
+            if f.read() == want:
+                return
+    except OSError:
+        pass
+    try:
+        with open(DNS_CONF, "w") as f:
+            f.write(want)
+        run(["nmcli", "general", "reload", "conf"])
+        run(["nmcli", "general", "reload", "dns-full"])
+        log("set the Pi's own DNS servers")
+    except OSError as e:
+        log("couldn't set DNS:", e)
+
+
 def main():
     import signal
 
@@ -1331,6 +1492,7 @@ def main():
         finally:
             os._exit(0)
     signal.signal(signal.SIGTERM, stop)
+    ensure_own_dns()
     cfg = load_config()
     if not os.path.exists(CONFIG):
         save_config(cfg)
@@ -1341,6 +1503,8 @@ def main():
     threading.Thread(target=phone_loop, daemon=True).start()
     threading.Thread(target=device_loop, daemon=True).start()
     threading.Thread(target=serve_portal, daemon=True).start()
+    threading.Thread(target=serve_appui, daemon=True).start()
+    threading.Thread(target=Bridge.loop, daemon=True).start()
     serve_admin()
 
 

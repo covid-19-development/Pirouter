@@ -56,10 +56,12 @@ final class LocalServer {
 
     // MARK: - HTTP
 
-    private struct Request {
+    struct Request {
         let method: String
         let path: String
+        let headers: [String: String]   // lower-case names
         let body: Data
+        let consumed: Int               // bytes of the buffer this request used
     }
 
     private func handle(_ conn: NWConnection) {
@@ -73,6 +75,12 @@ final class LocalServer {
             var buf = buffer
             if let data = data { buf.append(data) }
             if let req = LocalServer.parse(buf) {
+                if req.method == "GET" && req.path == "/bridge" {
+                    // The Pi keeps this one open and fetches the app's pages through it.
+                    let rest = Data(buf)
+                    Bridge.shared.attach(conn, leftover: rest.count > req.consumed ? rest.subdata(in: req.consumed..<rest.count) : Data())
+                    return
+                }
                 self.respond(conn, req)
             } else if isComplete || error != nil || buf.count > 1_000_000 {
                 conn.cancel()
@@ -82,24 +90,27 @@ final class LocalServer {
         }
     }
 
-    private static func parse(_ raw: Data) -> Request? {
+    static func parse(_ raw: Data) -> Request? {
         let buf = Data(raw)   // re-based so indices start at 0
         guard let end = buf.range(of: Data("\r\n\r\n".utf8)) else { return nil }
         let head = String(decoding: buf.subdata(in: 0..<end.lowerBound), as: UTF8.self)
         let lines = head.components(separatedBy: "\r\n")
         let first = lines.first?.split(separator: " ") ?? []
-        guard first.count >= 2 else { return Request(method: "", path: "", body: Data()) }
-        var length = 0
+        guard first.count >= 2 else {
+            return Request(method: "", path: "", headers: [:], body: Data(), consumed: end.upperBound)
+        }
+        var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             let kv = line.split(separator: ":", maxSplits: 1)
-            if kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
-                length = Int(kv[1].trimmingCharacters(in: .whitespaces)) ?? 0
+            if kv.count == 2 {
+                headers[kv[0].trimmingCharacters(in: .whitespaces).lowercased()] = kv[1].trimmingCharacters(in: .whitespaces)
             }
         }
+        let length = max(0, Int(headers["content-length"] ?? "0") ?? 0)
         let bodyStart = end.upperBound
         guard buf.count - bodyStart >= length else { return nil }
-        return Request(method: String(first[0]), path: String(first[1]),
-                       body: buf.subdata(in: bodyStart..<(bodyStart + length)))
+        return Request(method: String(first[0]), path: String(first[1]), headers: headers,
+                       body: buf.subdata(in: bodyStart..<(bodyStart + length)), consumed: bodyStart + length)
     }
 
     private func respond(_ conn: NWConnection, _ req: Request) {

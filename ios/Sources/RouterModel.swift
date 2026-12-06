@@ -104,6 +104,9 @@ final class RouterModel: ObservableObject {
         didSet { UserDefaults.standard.set(runInBackground, forKey: "runInBackground"); updateBackground() }
     }
     @Published private(set) var proxyState = "off"
+    @Published private(set) var bridgeConnected = false
+    @Published private(set) var reloadTick = 0
+    let pages = PageServer()
 
     // State
     @Published private(set) var status: PiStatus?
@@ -135,6 +138,15 @@ final class RouterModel: ObservableObject {
         server.onState = { [weak self] s in
             Task { @MainActor in self?.serverState = s }
         }
+        Bridge.shared.onChange = { [weak self] up in
+            Task { @MainActor in
+                guard let self = self else { return }
+                let was = self.bridgeConnected
+                self.bridgeConnected = up
+                if up && !was { self.reloadTick += 1 }   // show the Pi's pages as soon as it connects
+            }
+        }
+        pages.start()
         proxy.onState = { [weak self] s in
             Task { @MainActor in self?.proxyState = s }
         }
@@ -170,6 +182,7 @@ final class RouterModel: ObservableObject {
         active = isActive
         if isActive {
             startServer()
+            pages.start()
             updateProxy()
             keepAlive.resume()
         } else if !(runInBackground && keepAlive.running) {
@@ -280,6 +293,10 @@ final class RouterModel: ObservableObject {
         newAdmin2 = ""
         sending = true
         setNote(connected ? "Sending to the Pi..." : "Waiting for the Pi. Keep this app open with the Pi plugged in.", error: false)
+    }
+
+    func reloadPages() {
+        reloadTick += 1
     }
 
     // MARK: - Devices
