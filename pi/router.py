@@ -6,6 +6,11 @@ What it does
 - iPhone over USB: pairs, keeps iproxy tunnels up
     127.0.0.1:12334 -> phone:<hiddify port>   (sing-box sends all client traffic here)
     127.0.0.1:12451 -> phone:12450            (iPhone control app, while it's open)
+- iPhone over Wi-Fi (no cable): the phone joins the Pi's own network and the Pi Router app
+  shares 5G from there. A relay here carries 127.0.0.1:12334 -> <phone's Wi-Fi IP>:<proxy port>,
+  and settings/pages go to <phone>:12450 directly. Everything over Wi-Fi is signed with
+  "app_key", which the app only ever receives over USB (plug in once to pair). The phone's own
+  traffic is NOT forwarded, so iOS keeps using 5G (no loop). USB wins when plugged in.
 - Admin page:  https://10.42.0.1/   (login required; self-signed certificate)
 - Portal page: http://10.42.0.1/    (optional "Wi-Fi login" page with a game; no admin access)
 
@@ -53,9 +58,11 @@ MAX_UPLOAD = 25 * 1024 * 1024
 DEFAULTS = {"ssid": "Pi Router", "password": "changeme123", "band": "bg", "channel": 6, "hidden": False,
             "country": "US", "hiddify_port": PROXY_PORT, "version": 0,
             "admin_salt": "", "admin_hash": "",
-            "portal_enabled": False, "portal_site": "builtin", "portal_hours": 12, "portal_bar": True}
+            "portal_enabled": False, "portal_site": "builtin", "portal_hours": 12, "portal_bar": True,
+            "app_key": ""}
 
 state = {"phone": None, "phone_paired": False, "proxy_ok": False, "app_seen": 0.0,
+         "link": None, "wifi_phone_ip": "",
          "clients": [], "message": "", "started": time.time()}
 lock = threading.Lock()
 cfg_lock = threading.Lock()
@@ -288,9 +295,9 @@ class Tunnels:
         self.procs.clear()
 
 
-def socks_check(port, host="1.1.1.1", dport=443, timeout=6):
+def socks_check(port, host="1.1.1.1", dport=443, timeout=6, server="127.0.0.1"):
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+        with socket.create_connection((server, port), timeout=timeout) as s:
             s.sendall(b"\x05\x01\x00")
             if s.recv(2) != b"\x05\x00":
                 return False
@@ -302,6 +309,10 @@ def socks_check(port, host="1.1.1.1", dport=443, timeout=6):
 
 
 def app_request(method, path, body=None, timeout=3):
+    if state.get("link") == "wifi":
+        ip = state.get("wifi_phone_ip")
+        code, obj = wifi_http(ip, method, path, body, timeout) if ip else (0, None)
+        return obj if code == 200 else None
     data = json.dumps(body).encode() if body is not None else b""
     try:
         with socket.create_connection(("127.0.0.1", APP_LOCAL_PORT), timeout=timeout) as s:
@@ -320,6 +331,241 @@ def app_request(method, path, body=None, timeout=3):
         return json.loads(payload.decode() or "null")
     except Exception:  # noqa: BLE001
         return None
+
+
+def app_key():
+    """Shared secret with the iPhone app. Made once; handed to the app over USB only."""
+    cfg = load_config()
+    if len(cfg.get("app_key") or "") < 32:
+        with cfg_lock:
+            cfg = load_config()
+            if len(cfg.get("app_key") or "") < 32:
+                cfg["app_key"] = secrets.token_hex(32)
+                save_config(cfg)
+    return cfg["app_key"]
+
+
+def _sig(kind, nonce, middle, body):
+    msg = "pirouter-%s\n%s\n%s\n%s" % (kind, nonce, middle, hashlib.sha256(body).hexdigest())
+    return hmac.new(app_key().encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+
+def signed_head(method, path, body, nonce):
+    """Request line + auth headers for talking to the app over Wi-Fi (see PiAuth.swift)."""
+    return ("%s %s HTTP/1.1\r\nHost: pirouter\r\nX-Pi-Nonce: %s\r\nX-Pi-Sig: %s\r\n"
+            % (method, path, nonce, _sig("req", nonce, "%s %s" % (method, path), body)))
+
+
+def response_ok(head, body, nonce):
+    """True if the app signed this response with our key (it's really our phone)."""
+    lines = head.decode(errors="replace").split("\r\n")
+    try:
+        code = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        return False
+    got = ""
+    for l in lines[1:]:
+        k, _, v = l.partition(":")
+        if k.strip().lower() == "x-pi-sig":
+            got = v.strip().lower()
+    return bool(got) and hmac.compare_digest(got, _sig("resp", nonce, str(code), body))
+
+
+def wifi_http(ip, method, path, body=None, timeout=3):
+    """Signed request to the app at ip:12450. Returns (status, parsed JSON) or (status, None);
+    status is 0 if unreachable and -1 if the answer wasn't signed by our app."""
+    data = json.dumps(body).encode() if body is not None else b""
+    nonce = secrets.token_hex(16)
+    chunks = []
+    try:
+        with socket.create_connection((ip, APP_PHONE_PORT), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall((signed_head(method, path, data, nonce) +
+                       "Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                       % len(data)).encode() + data)
+            while True:
+                c = s.recv(65536)
+                if not c:
+                    break
+                chunks.append(c)
+                if sum(map(len, chunks)) > 4 * 1024 * 1024:
+                    return -1, None
+    except Exception:  # noqa: BLE001
+        return 0, None
+    head, _, payload = b"".join(chunks).partition(b"\r\n\r\n")
+    try:
+        code = int(head.split(b"\r\n", 1)[0].split()[1])
+    except (IndexError, ValueError):
+        return -1, None
+    try:
+        obj = json.loads(payload.decode() or "null")
+    except ValueError:
+        obj = None
+    if code == 403 and isinstance(obj, dict) and obj.get("error") == "not paired":
+        return 403, obj              # our app, just never plugged in
+    if not response_ok(head, payload, nonce):
+        return -1, None
+    return code, obj
+
+
+class Relay:
+    """127.0.0.1:PROXY_PORT -> phone's Wi-Fi IP:hiddify port. Only listens in Wi-Fi mode,
+    because in USB mode iproxy owns that port."""
+    sock = None
+    target = None
+    tlock = threading.Lock()
+
+    @classmethod
+    def start(cls, ip, port):
+        with cls.tlock:
+            cls.target = (ip, int(port))
+            if cls.sock:
+                return True
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", PROXY_PORT))
+                s.listen(128)
+            except OSError as e:
+                log("Wi-Fi relay couldn't listen (iproxy still closing?):", e)
+                return False
+            cls.sock = s
+        threading.Thread(target=cls.accept_loop, args=(s,), daemon=True).start()
+        log("Wi-Fi relay on", PROXY_PORT, "->", "%s:%s" % cls.target)
+        return True
+
+    @classmethod
+    def stop(cls):
+        with cls.tlock:
+            s, cls.sock = cls.sock, None
+        if s:
+            try:
+                s.close()
+            except OSError:
+                pass
+            log("Wi-Fi relay stopped")
+
+    @classmethod
+    def accept_loop(cls, srv):
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return          # stopped
+            threading.Thread(target=cls.handle, args=(c,), daemon=True).start()
+
+    @classmethod
+    def handle(cls, c):
+        target = cls.target
+        try:
+            u = socket.create_connection(target, timeout=8)
+        except OSError:
+            c.close()
+            return
+        for x in (c, u):
+            x.settimeout(None)
+            x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        def pump(a, b):
+            try:
+                while True:
+                    d = a.recv(65536)
+                    if not d:
+                        break
+                    b.sendall(d)
+            except OSError:
+                pass
+            finally:
+                for x in (a, b):
+                    try:
+                        x.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+        t = threading.Thread(target=pump, args=(u, c), daemon=True)
+        t.start()
+        pump(c, u)
+        t.join()
+        c.close()
+        u.close()
+
+
+NFT_PHONE = "pirouter_phone"
+_phone_fw = {"ip": None}
+
+
+def phone_firewall(ip):
+    """Never forward the Wi-Fi phone's own traffic: iOS then sees "no internet" on this Wi-Fi
+    and keeps its own traffic on 5G. Forwarding it would send Hiddify's traffic back into itself."""
+    if _phone_fw["ip"] == ip:
+        return
+    run(["nft", "delete", "table", "inet", NFT_PHONE])
+    if ip:
+        rules = """
+table inet %(t)s {
+  chain phonefwd {
+    type filter hook forward priority filter - 20; policy accept;
+    ip saddr %(ip)s drop
+    ip daddr %(ip)s drop
+  }
+}
+""" % {"t": NFT_PHONE, "ip": ip}
+        rc, out = run(["nft", "-f", "-"], input_text=rules)
+        if rc != 0:
+            log("phone firewall failed:", out.strip())
+            return
+    _phone_fw["ip"] = ip
+
+
+def find_wifi_phone(clients, scan=True):
+    """IP of our paired app on the Pi's Wi-Fi: the last one if it still answers, else (when
+    scanning) whichever client answers a signed hello. Returns (ip, unpaired_ip)."""
+    known = state.get("wifi_phone_ip")
+    ips = [c["ip"] for c in clients if c.get("ip")]
+    order = ([known] if known in ips else []) + ([i for i in ips if i != known] if scan else [])
+    unpaired = None
+    for ip in order:
+        code, obj = wifi_http(ip, "GET", "/hello", timeout=1.5)
+        if code == 200 and isinstance(obj, dict) and obj.get("app") == "pirouter":
+            return ip, None
+        if code == 403:
+            unpaired = ip
+    return None, unpaired
+
+
+def wifi_step(clients, last_check):
+    cfg = load_config()
+    due = time.time() - last_check > 10
+    if state.get("wifi_phone_ip") and not due:
+        ip, unpaired = state["wifi_phone_ip"], None      # re-checked every 10 s
+    else:
+        ip, unpaired = find_wifi_phone(clients, scan=due)
+    phone_firewall(ip or unpaired)
+    if not ip:
+        Relay.stop()
+        with lock:
+            if state["link"] == "wifi":
+                log("Wi-Fi phone gone")
+            state.update(link=None, wifi_phone_ip="", proxy_ok=False,
+                         message="The Pi Router app on this Wi-Fi isn't paired yet: plug the iPhone in by cable once."
+                         if unpaired else "")
+        return
+    if cfg.get("portal_enabled"):
+        allow_client(ip, 24)        # no welcome page for the phone itself
+    if not Relay.start(ip, int(cfg.get("hiddify_port") or PROXY_PORT)):
+        return
+    with lock:
+        if state["link"] != "wifi" or state["wifi_phone_ip"] != ip:
+            log("iPhone app on Wi-Fi at", ip)
+        state.update(link="wifi", wifi_phone_ip=ip)
+    if due:
+        ok = socks_check(PROXY_PORT)
+        with lock:
+            if ok != state["proxy_ok"]:
+                log("phone proxy reachable over Wi-Fi" if ok else "phone proxy not answering over Wi-Fi")
+            state["proxy_ok"] = ok
+            state["message"] = "" if ok else ("iPhone is on the Wi-Fi, but the app isn't sharing 5G. "
+                                              "Open Pi Router on the phone and turn on 5G sharing.")
+    app_sync(cfg, usb=False)
 
 
 LEASES = "/var/lib/NetworkManager/dnsmasq-wlan0.leases"
@@ -697,6 +943,7 @@ def status_payload():
     with lock:
         return {"devices": devices, "action_id": int(cfg.get("action_id", 0)),"ssid": cfg["ssid"], "band": cfg["band"], "channel": cfg.get("channel"), "hidden": cfg.get("hidden", False),
                 "version": cfg["version"], "phone": state["phone"], "proxy_ok": state["proxy_ok"],
+                "link": state["link"], "wifi_phone_ip": state["wifi_phone_ip"],
                 "clients": state["clients"], "uptime": int(time.time() - state["started"]),
                 "portal_enabled": cfg.get("portal_enabled", False), "portal_hours": cfg.get("portal_hours", 12),
                 "hiddify_port": cfg.get("hiddify_port"), "admin_set": bool(cfg.get("admin_hash")),
@@ -707,6 +954,8 @@ def app_status_payload():
     """Status for the iPhone app over USB: also includes the Wi-Fi password so the app can show it."""
     st = status_payload()
     st["password"] = load_config()["password"]
+    if state.get("link") == "usb":
+        st["app_key"] = app_key()     # pairing for Wi-Fi; never sent over Wi-Fi itself
     return st
 
 
@@ -732,10 +981,23 @@ def phone_step(tunnels, last_check):
     if udid is None:
         if state["phone"]:
             log("iPhone unplugged")
+            with lock:
+                state.update(link=None)
         tunnels.stop()
         with lock:
-            state.update(phone=None, proxy_ok=False, phone_paired=False)
+            state.update(phone=None, phone_paired=False)
+            clients = list(state["clients"])
+        wifi_step(clients, last_check)
         return
+    if state["link"] == "wifi":
+        log("iPhone plugged in: switching from Wi-Fi to USB")
+    Relay.stop()
+    with lock:
+        state["link"] = "usb"
+        # The phone may still be on the Pi's Wi-Fi: keep its own traffic off the Pi either way.
+        if state["wifi_phone_ip"] not in [c.get("ip") for c in state["clients"]]:
+            state["wifi_phone_ip"] = ""
+    phone_firewall(state["wifi_phone_ip"] or None)
     if not state["phone_paired"]:
         rc, _ = run(["idevicepair", "-u", udid, "validate"], timeout=10)
         if rc != 0:
@@ -757,14 +1019,19 @@ def phone_step(tunnels, last_check):
             state["proxy_ok"] = ok
             state["message"] = "" if ok else "iPhone found, but its 5G proxy isn't answering. Open the Pi Router app (or Hiddify) on the phone."
 
+    app_sync(cfg, usb=True)
+
+
+def app_sync(cfg, usb):
     # Settings from the iPhone app (it only answers while open). The USB link to a phone that
-    # trusted this Pi is the authority here, so the app can also set the admin password.
+    # trusted this Pi is the authority here, so the app can also set the admin password. Over
+    # Wi-Fi (signed, but can be overheard) everything except the admin password.
     wanted = app_request("GET", "/wanted")
     if isinstance(wanted, dict):
         with lock:
             state["app_seen"] = time.time()
         msg = None
-        pw = wanted.get("admin_password")
+        pw = wanted.get("admin_password") if usb else None
         if pw and int(wanted.get("admin_version", 0)) > int(cfg.get("admin_version", 0)):
             msg = set_admin_password(pw)
             if not msg:
@@ -1065,7 +1332,9 @@ class Admin(BaseHTTPRequestHandler):
                  "style=\"width:auto;padding:8px 14px;margin:0\">Log out</button></form></div>" % csrf),
        "current": "" if self.is_app else "<label>Current password</label><input type=password name=current autocomplete=current-password>",
        "note": ("<p class=err>%s</p>" % e(msg)) if msg else (("<p class=good>%s</p>" % e(ok)) if ok else ""),
-       "pc": "ok" if st["phone"] else "bad", "pt": "iPhone connected" if st["phone"] else "No iPhone on USB",
+       "pc": "ok" if st["link"] else "bad",
+       "pt": {"usb": "iPhone connected by cable", "wifi": "iPhone app connected over Wi-Fi (%s)" % e(st["wifi_phone_ip"])}.get(
+           st["link"], "No iPhone (plug it in, or join it to this Wi-Fi)"),
        "xc": "ok" if st["proxy_ok"] else "bad",
        "xt": "Internet through iPhone working" if st["proxy_ok"] else "No internet from the iPhone yet",
        "n": len(st["clients"]), "devices": devices_card(csrf),
@@ -1139,6 +1408,9 @@ class Admin(BaseHTTPRequestHandler):
                                  limit_mb=f.get("limit_mb") or 0, period=f.get("period"))
             return self.settings_page(s, err or "", "" if err else "Done.")
         if self.path == "/save/admin":
+            if self.is_app and state.get("link") != "usb":
+                return self.settings_page(s, "In the app, the admin password only changes over the cable "
+                                             "(Wi-Fi can be overheard). Plug in, or use https://10.42.0.1.")
             if Lockout.locked_for(self.ip()):
                 return self.settings_page(s, "Too many wrong passwords. Wait a few minutes.")
             if not self.is_app and not check_password(f.get("current", "")):
@@ -1200,7 +1472,8 @@ APP_SESSION = {"csrf": secrets.token_urlsafe(24), "exp": float("inf")}
 
 class AppUI(Admin):
     """The admin pages for the iPhone app. Listens on 127.0.0.1 only, so the only way in is the
-    USB bridge to the app (the USB link to a phone that trusted this Pi is the authority)."""
+    bridge to the app: over USB (a phone that trusted this Pi) or over Wi-Fi after a signed
+    handshake with the key the app got over USB. The admin password only changes over USB."""
     is_app = True
 
     def session(self):
@@ -1217,7 +1490,8 @@ class Bridge:
     """Carries the iPhone app's page requests to AppUI.
 
     The phone can't open connections to the Pi over USB, so the Pi dials the app
-    (127.0.0.1:12451 -> phone:12450 via iproxy), sends "GET /bridge", and keeps the socket open.
+    (127.0.0.1:12451 -> phone:12450 via iproxy, or <phone Wi-Fi IP>:12450 signed), sends
+    "GET /bridge", and keeps the socket open.
     Then each line is JSON. App -> Pi: {"id","method","path","headers","body"(base64)} or {"pong"}.
     Pi -> App: {"id","status","headers","body"(base64)} or {"ping"}.
     """
@@ -1227,7 +1501,7 @@ class Bridge:
     @classmethod
     def loop(cls):
         while True:
-            if state.get("phone_paired"):
+            if state.get("phone_paired") or state.get("link") == "wifi":
                 try:
                     cls.session()
                 except Exception as e:  # noqa: BLE001
@@ -1238,9 +1512,15 @@ class Bridge:
 
     @classmethod
     def session(cls):
-        sock = socket.create_connection(("127.0.0.1", APP_LOCAL_PORT), timeout=5)
+        wifi_ip = state.get("wifi_phone_ip") if state.get("link") == "wifi" else None
+        nonce = secrets.token_hex(16)
+        sock = socket.create_connection((wifi_ip, APP_PHONE_PORT) if wifi_ip else ("127.0.0.1", APP_LOCAL_PORT),
+                                        timeout=5)
         try:
-            sock.sendall(b"GET /bridge HTTP/1.1\r\nHost: pirouter\r\n\r\n")
+            if wifi_ip:
+                sock.sendall((signed_head("GET", "/bridge", b"", nonce) + "\r\n").encode())
+            else:
+                sock.sendall(b"GET /bridge HTTP/1.1\r\nHost: pirouter\r\n\r\n")
             buf = b""
             while b"\r\n\r\n" not in buf:
                 chunk = sock.recv(4096)
@@ -1252,6 +1532,8 @@ class Bridge:
             head, _, buf = buf.partition(b"\r\n\r\n")
             if b" 200" not in head.split(b"\r\n", 1)[0]:
                 raise ConnectionError("app refused bridge")
+            if wifi_ip and not response_ok(head, b"", nonce):
+                raise ConnectionError("bridge answer not signed by our app")
             wlock = threading.Lock()
             cls.connected = True
             log("app bridge connected")

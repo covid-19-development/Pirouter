@@ -62,6 +62,8 @@ struct PiStatus: Codable {
     var portal_enabled: Bool?
     var portal_hours: Int?
     var hiddify_port: Int?
+    var link: String?
+    var app_key: String?
     var admin_set: Bool?
     var admin_version: Int?
     var message: String?
@@ -104,6 +106,11 @@ final class RouterModel: ObservableObject {
         didSet { UserDefaults.standard.set(runInBackground, forKey: "runInBackground"); updateBackground() }
     }
     @Published private(set) var proxyState = "off"
+    /// Last time the Pi tried to reach us over Wi-Fi before we were paired.
+    @Published private(set) var wifiUnpaired: Date?
+    @Published private(set) var paired = PiAuth.paired
+    /// How the Pi last reached us: "usb" or "wifi".
+    @Published private(set) var link: String?
     @Published private(set) var bridgeConnected = false
     @Published private(set) var reloadTick = 0
     let pages = PageServer()
@@ -132,8 +139,11 @@ final class RouterModel: ObservableObject {
     private var ticker: Timer?
 
     init() {
-        server.onStatus = { [weak self] data in
-            Task { @MainActor in self?.received(data) }
+        server.onStatus = { [weak self] data, usb in
+            Task { @MainActor in self?.received(data, usb: usb) }
+        }
+        server.onUnpaired = { [weak self] in
+            Task { @MainActor in self?.wifiUnpaired = Date() }
         }
         server.onState = { [weak self] s in
             Task { @MainActor in self?.serverState = s }
@@ -217,8 +227,14 @@ final class RouterModel: ObservableObject {
 
     // MARK: - From the Pi
 
-    private func received(_ data: Data) {
+    private func received(_ data: Data, usb: Bool) {
         guard let s = try? JSONDecoder().decode(PiStatus.self, from: data) else { return }
+        if usb, let k = s.app_key {
+            PiAuth.store(k)       // the cable is the trusted way to pair for Wi-Fi
+            paired = PiAuth.paired
+        }
+        link = usb ? "usb" : "wifi"
+        wifiUnpaired = nil
         status = s
         lastSeen = Date()
         now = Date()
@@ -275,6 +291,9 @@ final class RouterModel: ObservableObject {
         if !newAdmin.isEmpty || !newAdmin2.isEmpty {
             guard newAdmin == newAdmin2 else { return setNote("The two admin passwords don't match.", error: true) }
             guard newAdmin.count >= 8 else { return setNote("Admin password must be at least 8 characters.", error: true) }
+            guard link != "wifi" || !connected else {
+                return setNote("The admin password only changes over the cable (Wi-Fi can be overheard). Plug in, or use https://10.42.0.1.", error: true)
+            }
         }
 
         let version = max(Int(Date().timeIntervalSince1970), (status?.version ?? 0) + 1)
@@ -292,7 +311,7 @@ final class RouterModel: ObservableObject {
         newAdmin = ""
         newAdmin2 = ""
         sending = true
-        setNote(connected ? "Sending to the Pi..." : "Waiting for the Pi. Keep this app open with the Pi plugged in.", error: false)
+        setNote(connected ? "Sending to the Pi..." : "Waiting for the Pi. Keep this app open, on the Pi's Wi-Fi or plugged in.", error: false)
     }
 
     func reloadPages() {

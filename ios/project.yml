@@ -20,6 +20,7 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: "The Pi Router connects to this app over its own Wi-Fi to share your 5G without a cable."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         ITSAppUsesNonExemptEncryption: false

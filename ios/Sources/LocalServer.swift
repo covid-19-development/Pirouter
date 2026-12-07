@@ -1,14 +1,17 @@
 import Foundation
 import Network
 
-/// Tiny HTTP server on the phone's loopback interface (port 12450).
-/// The Pi reaches it through the USB cable (usbmuxd/iproxy), polls GET /wanted for new settings,
-/// and posts its status to POST /status. Loopback-only: nothing on Wi-Fi can reach it, and iOS
-/// doesn't ask for Local Network permission.
+/// Tiny HTTP server on port 12450. The Pi polls GET /wanted for new settings and posts its
+/// status to POST /status, either through the USB cable (usbmuxd/iproxy; arrives as loopback)
+/// or over its own Wi-Fi from 10.42.0.1. Wi-Fi requests must be signed with the key the Pi
+/// gave us over USB (PiAuth); anything else on the Wi-Fi is refused.
 final class LocalServer {
     static let port: UInt16 = 12450
 
-    var onStatus: ((Data) -> Void)?
+    /// Status from the Pi; the Bool is true when it came over USB.
+    var onStatus: ((Data, Bool) -> Void)?
+    /// The Pi tried Wi-Fi but we have no key yet (plug in once to pair).
+    var onUnpaired: (() -> Void)?
     var onState: ((String) -> Void)?
 
     private var listener: NWListener?
@@ -27,8 +30,7 @@ final class LocalServer {
 
     func start() {
         stop()
-        let params = NWParameters.tcp
-        params.requiredInterfaceType = .loopback
+        let params = NWParameters.tcp       // all interfaces: USB (loopback) and the Pi's Wi-Fi
         params.allowLocalEndpointReuse = true
         guard let port = NWEndpoint.Port(rawValue: LocalServer.port) else { return }
         do {
@@ -65,27 +67,49 @@ final class LocalServer {
     }
 
     private func handle(_ conn: NWConnection) {
+        let origin = PiAuth.origin(of: conn)
+        if origin == .other {
+            conn.cancel()
+            return
+        }
         conn.start(queue: queue)
-        receive(conn, buffer: Data())
+        receive(conn, buffer: Data(), usb: origin == .usb)
     }
 
-    private func receive(_ conn: NWConnection, buffer: Data) {
+    private func receive(_ conn: NWConnection, buffer: Data, usb: Bool) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self else { conn.cancel(); return }
             var buf = buffer
             if let data = data { buf.append(data) }
             if let req = LocalServer.parse(buf) {
+                var nonce: String? = nil
+                if !usb {
+                    guard PiAuth.paired else {
+                        self.onUnpaired?()
+                        return self.send(conn, "403 Forbidden", Data("{\"error\":\"not paired\"}".utf8), nonce: nil)
+                    }
+                    guard PiAuth.requestOK(method: req.method, path: req.path, body: req.body,
+                                           nonce: req.headers["x-pi-nonce"], sig: req.headers["x-pi-sig"]) else {
+                        return self.send(conn, "403 Forbidden", Data("{}".utf8), nonce: nil)
+                    }
+                    nonce = req.headers["x-pi-nonce"]
+                }
                 if req.method == "GET" && req.path == "/bridge" {
                     // The Pi keeps this one open and fetches the app's pages through it.
                     let rest = Data(buf)
-                    Bridge.shared.attach(conn, leftover: rest.count > req.consumed ? rest.subdata(in: req.consumed..<rest.count) : Data())
+                    var extra = ""
+                    if let n = nonce, let sig = PiAuth.responseSig(nonce: n, status: 200, body: Data()) {
+                        extra = "X-Pi-Sig: \(sig)\r\n"
+                    }
+                    Bridge.shared.attach(conn, leftover: rest.count > req.consumed ? rest.subdata(in: req.consumed..<rest.count) : Data(),
+                                         extraHeaders: extra)
                     return
                 }
-                self.respond(conn, req)
+                self.respond(conn, req, usb: usb, nonce: nonce)
             } else if isComplete || error != nil || buf.count > 1_000_000 {
                 conn.cancel()
             } else {
-                self.receive(conn, buffer: buf)
+                self.receive(conn, buffer: buf, usb: usb)
             }
         }
     }
@@ -113,18 +137,38 @@ final class LocalServer {
                        body: buf.subdata(in: bodyStart..<(bodyStart + length)), consumed: bodyStart + length)
     }
 
-    private func respond(_ conn: NWConnection, _ req: Request) {
+    private func respond(_ conn: NWConnection, _ req: Request, usb: Bool, nonce: String?) {
         var code = "200 OK"
         var body = Data("{}".utf8)
-        if req.method == "GET" && req.path == "/wanted" {
+        if req.method == "GET" && req.path == "/hello" {
+            body = Data("{\"app\":\"pirouter\"}".utf8)
+        } else if req.method == "GET" && req.path == "/wanted" {
             body = currentWanted()
+            if !usb { body = LocalServer.withoutAdminPassword(body) }
         } else if req.method == "POST" && req.path == "/status" {
-            onStatus?(req.body)
+            onStatus?(req.body, usb)
         } else {
             code = "404 Not Found"
         }
-        var out = Data("HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        send(conn, code, body, nonce: nonce)
+    }
+
+    private func send(_ conn: NWConnection, _ code: String, _ body: Data, nonce: String?) {
+        var head = "HTTP/1.1 \(code)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n"
+        if let n = nonce, let status = Int(code.prefix(3)), let sig = PiAuth.responseSig(nonce: n, status: status, body: body) {
+            head += "X-Pi-Sig: \(sig)\r\n"
+        }
+        var out = Data((head + "\r\n").utf8)
         out.append(body)
         conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    /// Wi-Fi traffic can be sniffed by anyone with the Wi-Fi password, so the admin password
+    /// only ever travels over the cable.
+    static func withoutAdminPassword(_ data: Data) -> Data {
+        guard var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return data }
+        obj.removeValue(forKey: "admin_password")
+        obj.removeValue(forKey: "admin_version")
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
     }
 }

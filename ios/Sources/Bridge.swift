@@ -4,7 +4,8 @@ import Network
 /// The Pi's connection into this app, used to fetch the Pi's pages.
 ///
 /// The phone can't open connections to the Pi over USB (usbmux only goes computer -> phone), so the
-/// Pi dials our loopback server (LocalServer, port 12450) with "GET /bridge" and keeps it open.
+/// Pi dials our server (LocalServer, port 12450; over USB or, signed, over its Wi-Fi) with
+/// "GET /bridge" and keeps it open.
 /// After that each line is JSON:
 ///   app -> Pi: {"id": n, "method", "path", "headers", "body": base64}   and {"pong": 1}
 ///   Pi -> app: {"id": n, "status", "headers", "body": base64}            and {"ping": 1}
@@ -29,12 +30,12 @@ final class Bridge {
     var connected: Bool { queue.sync { conn != nil } }
 
     /// LocalServer hands over a connection that asked for /bridge.
-    func attach(_ c: NWConnection, leftover: Data) {
+    func attach(_ c: NWConnection, leftover: Data, extraHeaders: String = "") {
         queue.async {
             self.drop()
             self.conn = c
             self.buffer = leftover
-            let head = Data("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n".utf8)
+            let head = Data("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\(extraHeaders)\r\n".utf8)
             c.send(content: head, completion: .contentProcessed { _ in })
             self.processLines()
             self.receive(c)

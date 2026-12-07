@@ -60,8 +60,16 @@ struct PhoneTab: View {
     private var statusSection: some View {
         Section {
             row(ok: model.connected || model.bridgeConnected,
-                title: (model.connected || model.bridgeConnected) ? "Connected to the Pi" : "Waiting for the Pi",
-                detail: (model.connected || model.bridgeConnected) ? nil : "Plug the Pi into this iPhone with a data cable.")
+                title: (model.connected || model.bridgeConnected)
+                    ? (model.link == "wifi" ? "Connected to the Pi over Wi-Fi" : "Connected to the Pi by cable")
+                    : "Waiting for the Pi",
+                detail: (model.connected || model.bridgeConnected) ? nil :
+                    (model.paired ? "Join the Pi's Wi-Fi network, or plug the Pi into this iPhone with a data cable."
+                                  : "Plug the Pi into this iPhone with a data cable once. After that it also works over the Pi's Wi-Fi, no cable."))
+            if model.wifiUnpaired != nil && !model.paired {
+                Text("The Pi found this iPhone on its Wi-Fi, but they aren't paired yet. Plug in the cable once to pair.")
+                    .foregroundStyle(.orange).font(.footnote)
+            }
             if let s = model.status, model.connected {
                 row(ok: s.proxy_ok == true,
                     title: s.proxy_ok == true ? "Sharing your 5G" : "The Pi can't reach the 5G proxy",
@@ -97,7 +105,7 @@ struct PhoneTab: View {
             Text("5G sharing")
         } footer: {
             Text(model.builtInProxy
-                 ? "No Hiddify needed. With background on, the Pi stays online after you leave this app or lock the phone (it plays silence to stay awake, which uses a little battery). If you swipe the app away, sharing stops."
+                 ? "No Hiddify needed. Works by cable, or over the Pi's Wi-Fi once paired (the iPhone will say that Wi-Fi has no internet; that's expected, the phone itself stays on 5G). With background on, the Pi stays online after you leave this app or lock the phone (it plays silence to stay awake, which uses a little battery). If you swipe the app away, sharing stops."
                  : "Using Hiddify: keep Hiddify connected with its mixed port set to the phone proxy port (change it on the Router tab).")
         }
     }

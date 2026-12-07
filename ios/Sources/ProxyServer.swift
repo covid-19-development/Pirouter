@@ -1,9 +1,11 @@
 import Foundation
 import Network
 
-/// Built-in replacement for Hiddify: a SOCKS5 server on the phone's loopback interface.
-/// The Pi reaches it over USB (usbmuxd/iproxy) exactly like it reached Hiddify's mixed port,
-/// and the phone opens the real connections over its own internet (5G).
+/// Built-in replacement for Hiddify: a SOCKS5 server for the Pi.
+/// The Pi reaches it over USB (usbmuxd/iproxy, arrives as loopback) or over its own Wi-Fi
+/// (from 10.42.0.1 only; nobody else on that Wi-Fi gets in), and the phone opens the real
+/// connections over its own internet. Connections that came over the Pi's Wi-Fi go out over
+/// cellular, never back into that Wi-Fi.
 ///
 /// Speaks plain SOCKS5 CONNECT for TCP, plus sing-box's UDP-over-TCP (the Pi's sing-box
 /// sends UDP that way because the USB link only carries TCP):
@@ -46,8 +48,7 @@ final class ProxyServer {
         listener = nil
         ready = false
         port = newPort
-        let params = NWParameters.tcp
-        params.requiredInterfaceType = .loopback
+        let params = NWParameters.tcp       // all interfaces: USB (loopback) and the Pi's Wi-Fi
         params.allowLocalEndpointReuse = true
         guard let p = NWEndpoint.Port(rawValue: newPort), newPort > 0 else {
             onState?("bad port")
@@ -76,7 +77,9 @@ final class ProxyServer {
             }
             l.newConnectionHandler = { [weak self] conn in
                 guard let self = self else { conn.cancel(); return }
-                let s = ProxySession(client: conn, queue: self.queue)
+                let origin = PiAuth.origin(of: conn)
+                guard origin != .other else { conn.cancel(); return }
+                let s = ProxySession(client: conn, queue: self.queue, viaWifi: origin == .piWifi)
                 let id = ObjectIdentifier(s)
                 self.sessions[id] = s
                 s.onClose = { [weak self] in self?.sessions[id] = nil }
@@ -113,9 +116,14 @@ final class ProxySession {
     private var uotConnect = false
     private var udpTargets: [String: NWConnection] = [:]
 
-    init(client: NWConnection, queue: DispatchQueue) {
+    /// The Pi reached us over its Wi-Fi: send everything out over cellular so it can't loop
+    /// back into that Wi-Fi.
+    private let viaWifi: Bool
+
+    init(client: NWConnection, queue: DispatchQueue, viaWifi: Bool) {
         self.client = client
         self.queue = queue
+        self.viaWifi = viaWifi
     }
 
     func start() {
@@ -249,8 +257,9 @@ final class ProxySession {
         }
     }
 
-    private static func outboundParams(_ base: NWParameters) -> NWParameters {
+    private func outboundParams(_ base: NWParameters) -> NWParameters {
         base.prohibitedInterfaceTypes = [.loopback]   // never let clients reach this phone's own ports
+        if viaWifi { base.requiredInterfaceType = .cellular }
         return base
     }
 
@@ -260,7 +269,7 @@ final class ProxySession {
         let tcp = NWProtocolTCP.Options()
         tcp.connectionTimeout = 15
         tcp.noDelay = true
-        let params = ProxySession.outboundParams(NWParameters(tls: nil, tcp: tcp))
+        let params = outboundParams(NWParameters(tls: nil, tcp: tcp))
         let up = NWConnection(host: host, port: port, using: params)
         upstream = up
         var answered = false
@@ -372,7 +381,7 @@ final class ProxySession {
         if udpTargets.count >= ProxySession.maxUDPTargets {
             if let oldest = udpTargets.first { oldest.value.cancel(); udpTargets[oldest.key] = nil }
         }
-        let c = NWConnection(host: host, port: port, using: ProxySession.outboundParams(.udp))
+        let c = NWConnection(host: host, port: port, using: outboundParams(.udp))
         udpTargets[key] = c
         c.stateUpdateHandler = { [weak self, weak c] state in
             guard let self = self, let c = c else { return }
