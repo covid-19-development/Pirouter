@@ -5,6 +5,9 @@ on:
     paths: ["ios/**", ".github/workflows/build-ios.yml"]
   workflow_dispatch:
 
+permissions:
+  contents: write          # publish the release that SideStore updates from
+
 jobs:
   build:
     runs-on: macos-15
@@ -16,11 +19,12 @@ jobs:
           brew install xcodegen
           cd ios && xcodegen generate
 
-      - name: Build (unsigned; Sideloadly signs it with your Apple ID)
+      - name: Build (unsigned; SideStore/Sideloadly signs it with your Apple ID)
         run: |
           cd ios
           xcodebuild -project PiRouter.xcodeproj -scheme PiRouter -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} MARKETING_VERSION=1.0.${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 
       - name: Package .ipa
@@ -34,3 +38,18 @@ jobs:
         with:
           name: PiRouter-ipa
           path: ios/PiRouter.ipa
+
+      # Each build on main becomes a release. SideStore reads
+      #   https://github.com/<repo>/releases/latest/download/source.json
+      # and offers the update; the app checks the same file and shows an Update button.
+      - name: Publish release + SideStore source
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ github.event.head_commit.message || 'Manual build' }}
+        run: |
+          cd ios
+          python3 make_source.py ${{ github.run_number }} PiRouter.ipa ${{ github.repository }} source.json
+          gh release create app-build-${{ github.run_number }} PiRouter.ipa source.json \
+            --title "Pi Router 1.0.${{ github.run_number }}" --notes "$NOTES" \
+            --latest --target ${{ github.sha }}

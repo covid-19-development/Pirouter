@@ -4,6 +4,7 @@ import SwiftUI
 /// (the parts that must run on the phone: 5G sharing and staying awake).
 struct ContentView: View {
     @EnvironmentObject var model: RouterModel
+    @EnvironmentObject var updater: Updater
 
     var body: some View {
         TabView {
@@ -11,6 +12,7 @@ struct ContentView: View {
                 .tabItem { Label("Router", systemImage: "wifi.router") }
             PhoneTab()
                 .tabItem { Label("This iPhone", systemImage: "iphone") }
+                .badge(updater.updateAvailable ? 1 : 0)
         }
     }
 }
@@ -41,6 +43,7 @@ struct RouterTab: View {
 
 struct PhoneTab: View {
     @EnvironmentObject var model: RouterModel
+    @EnvironmentObject var updater: Updater
 
     var body: some View {
         NavigationStack {
@@ -52,6 +55,7 @@ struct PhoneTab: View {
                 } header: {
                     Text("Screen")
                 }
+                updateSection
             }
             .navigationTitle("This iPhone")
         }
@@ -81,6 +85,25 @@ struct PhoneTab: View {
             }
         } header: {
             Text("Status")
+        }
+    }
+
+    private var updateSection: some View {
+        Section {
+            if let l = updater.latest, updater.updateAvailable {
+                row(ok: false, title: "Update available: \(l.version)", detail: l.notes.isEmpty ? nil : l.notes)
+                Button("Update with SideStore") { updater.install() }
+            } else if updater.latest != nil {
+                row(ok: true, title: "Up to date", detail: nil)
+            } else if let e = updater.error {
+                Text(e).font(.footnote).foregroundStyle(.secondary)
+            }
+            Button(updater.checking ? "Checking..." : "Check for updates") { updater.check(force: true) }
+                .disabled(updater.checking)
+        } header: {
+            Text("App")
+        } footer: {
+            Text("This is version \(updater.currentVersion). Updates install through SideStore, which also renews the app every 7 days.")
         }
     }
 
